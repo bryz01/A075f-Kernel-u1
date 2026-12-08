@@ -20,6 +20,7 @@
  *
  */
 
+#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/sysfs.h>
 #include <linux/err.h>
@@ -29,6 +30,9 @@
 #include <linux/cpufreq.h>
 #include <linux/cpufreq_limit.h>
 #include <linux/platform_device.h>
+#include <linux/jiffies.h>
+#include <linux/thermal.h>
+#include <linux/workqueue.h>
 #if IS_ENABLED(CONFIG_OF)
 #include <linux/of.h>
 #endif
@@ -47,6 +51,20 @@ static int ltl_max_freq_div;
 static int last_min_req_val;
 static int last_max_req_val;
 DEFINE_MUTEX(cpufreq_limit_mutex);
+
+#define CPUFREQ_THERMAL_CEIL_DEFAULT_MC	(85000)
+#define CPUFREQ_THERMAL_CEIL_MIN_MC	(60000)
+#define CPUFREQ_THERMAL_CEIL_MAX_MC	(95000)
+#define CPUFREQ_THERMAL_HYST_MC		(2000)
+#define CPUFREQ_THERMAL_POLL_MS		(1000)
+
+static DEFINE_MUTEX(ssrm_gate_lock);
+static unsigned int g_ssrm_ceiling_mc = CPUFREQ_THERMAL_CEIL_DEFAULT_MC;
+static bool g_ssrm_throttle_active;
+static bool g_ssrm_ready;
+static int g_ssrm_applied_max = -1;
+static void ssrm_thermal_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ssrm_thermal_work, ssrm_thermal_work_fn);
 
 /*
  * The default value will be updated
@@ -256,11 +274,139 @@ static ssize_t cpufreq_table_show(struct kobject *kobj,
 	return cpufreq_limit_get_table(buf);
 }
 
+static int cpufreq_limit_read_soc_temp(int *temp_mc)
+{
+	struct thermal_zone_device *tz;
+
+	tz = thermal_zone_get_zone_by_name("soc_max");
+	if (IS_ERR(tz))
+		return PTR_ERR(tz);
+
+	return thermal_zone_get_temp(tz, temp_mc);
+}
+
+static void cpufreq_limit_sync_max_cap(void)
+{
+	unsigned int ceiling_mc = READ_ONCE(g_ssrm_ceiling_mc);
+	int temp_mc = 0;
+	int temp_ret = -ENODEV;
+	int req_max, desired;
+	bool allow = true;
+	bool need_poll = false;
+
+	if (ceiling_mc > 0)
+		temp_ret = cpufreq_limit_read_soc_temp(&temp_mc);
+
+	mutex_lock(&ssrm_gate_lock);
+	if (!g_ssrm_ready) {
+		mutex_unlock(&ssrm_gate_lock);
+		return;
+	}
+
+	ceiling_mc = READ_ONCE(g_ssrm_ceiling_mc);
+	req_max = last_max_req_val;
+
+	if (req_max == -1) {
+		g_ssrm_throttle_active = false;
+		if (g_ssrm_applied_max != -1) {
+			_set_freq_limit(DVFS_USER_ID, 0, -1);
+			g_ssrm_applied_max = -1;
+		}
+	} else if (req_max > 0) {
+		if (ceiling_mc == 0) {
+			g_ssrm_throttle_active = false;
+			allow = true;
+			need_poll = false;
+		} else if (temp_ret != 0) {
+			/* Fail-safe: enforce throttle cap if soc_max is unreadable */
+			allow = true;
+			need_poll = true;
+		} else {
+			if (g_ssrm_throttle_active) {
+				if (temp_mc <= (int)ceiling_mc - CPUFREQ_THERMAL_HYST_MC)
+					g_ssrm_throttle_active = false;
+			} else {
+				if (temp_mc >= (int)ceiling_mc)
+					g_ssrm_throttle_active = true;
+			}
+			allow = g_ssrm_throttle_active;
+			need_poll = true;
+		}
+
+		desired = allow ? req_max : -1;
+		if (desired != g_ssrm_applied_max) {
+			pr_info("%s: ssrm max_limit req=%d applied=%d (soc_max=%d mC, ret=%d, ceiling=%u mC)\n",
+				__func__, req_max, desired, temp_mc, temp_ret, ceiling_mc);
+			_set_freq_limit(DVFS_USER_ID, 0, desired);
+			g_ssrm_applied_max = desired;
+		}
+	}
+
+	if (need_poll)
+		schedule_delayed_work(&ssrm_thermal_work,
+				msecs_to_jiffies(CPUFREQ_THERMAL_POLL_MS));
+	mutex_unlock(&ssrm_gate_lock);
+
+	if (!need_poll)
+		cancel_delayed_work(&ssrm_thermal_work);
+}
+
+static void ssrm_thermal_work_fn(struct work_struct *work)
+{
+	cpufreq_limit_sync_max_cap();
+}
+
+static int ssrm_thermal_ceiling_set(const char *val,
+				const struct kernel_param *kp)
+{
+	unsigned int new_ceil = 0;
+	int ret;
+
+	ret = kstrtouint(val, 10, &new_ceil);
+	if (ret)
+		return ret;
+
+	if (new_ceil != 0 &&
+	    (new_ceil < CPUFREQ_THERMAL_CEIL_MIN_MC ||
+	     new_ceil > CPUFREQ_THERMAL_CEIL_MAX_MC))
+		return -EINVAL;
+
+	mutex_lock(&ssrm_gate_lock);
+	WRITE_ONCE(g_ssrm_ceiling_mc, new_ceil);
+	g_ssrm_throttle_active = false;
+	mutex_unlock(&ssrm_gate_lock);
+
+	cpufreq_limit_sync_max_cap();
+	return 0;
+}
+
+static int ssrm_thermal_ceiling_get(char *buffer,
+				const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%u\n",
+			READ_ONCE(g_ssrm_ceiling_mc));
+}
+
+static const struct kernel_param_ops ssrm_thermal_ceiling_ops = {
+	.set = ssrm_thermal_ceiling_set,
+	.get = ssrm_thermal_ceiling_get,
+};
+module_param_cb(thermal_ceiling_mc, &ssrm_thermal_ceiling_ops,
+		&g_ssrm_ceiling_mc, 0644);
+MODULE_PARM_DESC(thermal_ceiling_mc,
+	"SoC temp ceiling in mC before Samsung cpufreq_max_limit applies (0=stock, 60000..95000, default 85000)");
+
 static ssize_t cpufreq_max_limit_show(struct kobject *kobj,
 					struct kobj_attribute *attr,
 					char *buf)
 {
-	return sprintf(buf, "%d\n", last_max_req_val);
+	int val;
+
+	mutex_lock(&ssrm_gate_lock);
+	val = last_max_req_val;
+	mutex_unlock(&ssrm_gate_lock);
+
+	return sprintf(buf, "%d\n", val);
 }
 
 static ssize_t cpufreq_max_limit_store(struct kobject *kobj,
@@ -275,8 +421,11 @@ static ssize_t cpufreq_max_limit_store(struct kobject *kobj,
 		goto out;
 	}
 
-	_set_freq_limit(DVFS_USER_ID, 0, val);
+	mutex_lock(&ssrm_gate_lock);
 	last_max_req_val = val;
+	mutex_unlock(&ssrm_gate_lock);
+
+	cpufreq_limit_sync_max_cap();
 	ret = count;
 out:
 	return ret;
@@ -623,6 +772,12 @@ int cpufreq_limit_probe(struct platform_device *pdev)
 		goto probe_failed;
 	}
 
+	mutex_lock(&ssrm_gate_lock);
+	g_ssrm_applied_max = -1;
+	g_ssrm_throttle_active = false;
+	g_ssrm_ready = true;
+	mutex_unlock(&ssrm_gate_lock);
+
 	pr_info("%s: done\n", __func__);
 
 probe_failed:
@@ -635,6 +790,11 @@ static int cpufreq_limit_remove(struct platform_device *pdev)
 	int ret = 0;
 
 	pr_info("%s: start\n", __func__);
+
+	mutex_lock(&ssrm_gate_lock);
+	g_ssrm_ready = false;
+	mutex_unlock(&ssrm_gate_lock);
+	cancel_delayed_work_sync(&ssrm_thermal_work);
 
 	/* remove kernel object */
 	if (cpufreq_kobj) {

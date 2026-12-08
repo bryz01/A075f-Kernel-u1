@@ -48,6 +48,24 @@ static struct therm_intf_info tm_data;
 void __iomem *thermal_csram_base;
 EXPORT_SYMBOL(thermal_csram_base);
 void __iomem *thermal_apu_mbox_base;
+
+#define TTJ_FLOOR_DEFAULT_MC	(85000)
+#define TTJ_FLOOR_MIN_MC	(60000)
+#define TTJ_FLOOR_MAX_MC	(95000)
+
+static DEFINE_MUTEX(ttj_param_lock);
+static unsigned int g_ttj_floor_mc = TTJ_FLOOR_DEFAULT_MC;
+static unsigned int raw_catm_cpu_ttj = 95000;
+static unsigned int raw_catm_gpu_ttj = 95000;
+static unsigned int raw_catm_apu_ttj = 95000;
+static unsigned int raw_min_ttj = 63000;
+
+static unsigned int clamp_ttj_floor(unsigned int ttj, unsigned int floor_mc)
+{
+	if (floor_mc > 0 && ttj > 0 && ttj < floor_mc)
+		return floor_mc;
+	return ttj;
+}
 EXPORT_SYMBOL(thermal_apu_mbox_base);
 struct frs_info frs_data;
 EXPORT_SYMBOL(frs_data);
@@ -164,6 +182,7 @@ static ssize_t headroom_info_show(struct kobject *kobj,
 static void write_ttj(int user, unsigned int cpu_ttj, unsigned int gpu_ttj,
 	unsigned int apu_ttj)
 {
+	unsigned int floor_mc = READ_ONCE(g_ttj_floor_mc);
 
 	pr_info("%s %d %d\n", __func__, user, cpu_ttj);
 	mutex_lock(&tm_data.lock);
@@ -173,16 +192,23 @@ static void write_ttj(int user, unsigned int cpu_ttj, unsigned int gpu_ttj,
 	else if (user == JATM_OFF)
 		tm_data.tj_info.jatm_on = 0;
 	else if (user == CATM) {
-		tm_data.tj_info.catm_cpu_ttj = cpu_ttj;
-		tm_data.tj_info.catm_gpu_ttj = gpu_ttj;
-		tm_data.tj_info.catm_apu_ttj = apu_ttj;
+		raw_catm_cpu_ttj = cpu_ttj;
+		raw_catm_gpu_ttj = gpu_ttj;
+		raw_catm_apu_ttj = apu_ttj;
+		tm_data.tj_info.catm_cpu_ttj = clamp_ttj_floor(cpu_ttj, floor_mc);
+		tm_data.tj_info.catm_gpu_ttj = clamp_ttj_floor(gpu_ttj, floor_mc);
+		tm_data.tj_info.catm_apu_ttj = clamp_ttj_floor(apu_ttj, floor_mc);
 	}
 
 	if (tm_data.tj_info.jatm_on == 1) {
-		therm_intf_write_csram(cpu_ttj, TTJ_OFFSET);
-		therm_intf_write_csram(gpu_ttj, TTJ_OFFSET + 4);
-		therm_intf_write_csram(apu_ttj, TTJ_OFFSET + 8);
-		therm_intf_write_apu_mbox(apu_ttj, APU_MBOX_TTJ_OFFSET);
+		unsigned int eff_cpu = clamp_ttj_floor(cpu_ttj, floor_mc);
+		unsigned int eff_gpu = clamp_ttj_floor(gpu_ttj, floor_mc);
+		unsigned int eff_apu = clamp_ttj_floor(apu_ttj, floor_mc);
+
+		therm_intf_write_csram(eff_cpu, TTJ_OFFSET);
+		therm_intf_write_csram(eff_gpu, TTJ_OFFSET + 4);
+		therm_intf_write_csram(eff_apu, TTJ_OFFSET + 8);
+		therm_intf_write_apu_mbox(eff_apu, APU_MBOX_TTJ_OFFSET);
 	} else {
 		therm_intf_write_csram(tm_data.tj_info.catm_cpu_ttj, TTJ_OFFSET);
 		therm_intf_write_csram(tm_data.tj_info.catm_gpu_ttj, TTJ_OFFSET + 4);
@@ -202,8 +228,72 @@ static void write_max_ttj(unsigned int cpu_max_ttj,
 
 static void write_min_ttj(unsigned int min_ttj)
 {
-	tm_data.tj_info.min_ttj = min_ttj;
+	unsigned int floor_mc = READ_ONCE(g_ttj_floor_mc);
+
+	mutex_lock(&tm_data.lock);
+	raw_min_ttj = min_ttj;
+	tm_data.tj_info.min_ttj = clamp_ttj_floor(min_ttj, floor_mc);
+	mutex_unlock(&tm_data.lock);
 }
+
+static int ttj_floor_mc_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int new_floor = 0;
+	int ret;
+
+	ret = kstrtouint(val, 10, &new_floor);
+	if (ret)
+		return ret;
+
+	if (new_floor != 0 &&
+	    (new_floor < TTJ_FLOOR_MIN_MC || new_floor > TTJ_FLOOR_MAX_MC))
+		return -EINVAL;
+
+	mutex_lock(&ttj_param_lock);
+	WRITE_ONCE(g_ttj_floor_mc, new_floor);
+	if (tm_data.sw_ready) {
+		unsigned int cpu_ttj, gpu_ttj, min_ttj;
+
+		mutex_lock(&tm_data.lock);
+		cpu_ttj = clamp_ttj_floor(raw_catm_cpu_ttj, new_floor);
+		gpu_ttj = clamp_ttj_floor(raw_catm_gpu_ttj, new_floor);
+		min_ttj = clamp_ttj_floor(raw_min_ttj, new_floor);
+		tm_data.tj_info.catm_cpu_ttj = cpu_ttj;
+		tm_data.tj_info.catm_gpu_ttj = gpu_ttj;
+		tm_data.tj_info.catm_apu_ttj =
+			clamp_ttj_floor(raw_catm_apu_ttj, new_floor);
+		tm_data.tj_info.min_ttj = min_ttj;
+		if (tm_data.tj_info.jatm_on != 1) {
+			therm_intf_write_csram(tm_data.tj_info.catm_cpu_ttj,
+				TTJ_OFFSET);
+			therm_intf_write_csram(tm_data.tj_info.catm_gpu_ttj,
+				TTJ_OFFSET + 4);
+			therm_intf_write_csram(tm_data.tj_info.catm_apu_ttj,
+				TTJ_OFFSET + 8);
+			therm_intf_write_apu_mbox(tm_data.tj_info.catm_apu_ttj,
+				APU_MBOX_TTJ_OFFSET);
+		}
+		mutex_unlock(&tm_data.lock);
+		pr_info("[thermal_ttj] ttj_floor_mc=%u (cpu=%u gpu=%u min=%u)\n",
+			new_floor, cpu_ttj, gpu_ttj, min_ttj);
+	}
+	mutex_unlock(&ttj_param_lock);
+
+	return 0;
+}
+
+static int ttj_floor_mc_get(char *buffer, const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%u\n", READ_ONCE(g_ttj_floor_mc));
+}
+
+static const struct kernel_param_ops ttj_floor_mc_ops = {
+	.set = ttj_floor_mc_set,
+	.get = ttj_floor_mc_get,
+};
+module_param_cb(ttj_floor_mc, &ttj_floor_mc_ops, &g_ttj_floor_mc, 0644);
+MODULE_PARM_DESC(ttj_floor_mc,
+	"Minimum target junction temp in mC (0=stock, 60000..95000, default 85000)");
 
 int get_catm_min_ttj(void)
 {
@@ -1065,30 +1155,40 @@ static int therm_intf_probe(struct platform_device *pdev)
 	tm_data.cpu_cluster_num = max_perf_domain + 1;
 	dev_info(&pdev->dev, "cpu_cluster_num = %d\n", tm_data.cpu_cluster_num);
 
-	ret = sysfs_create_group(kernel_kobj, &thermal_attr_group);
-	if (ret) {
-		dev_err(&pdev->dev, "failed to create thermal sysfs, ret=%d!\n", ret);
-		return ret;
-	}
-
-	therm_intf_debugfs_init();
-
 	mutex_init(&tm_data.lock);
 
-	tm_data.sw_ready = 1;
+	mutex_lock(&ttj_param_lock);
 	tm_data.tj_info.catm_cpu_ttj = 95000;
 	tm_data.tj_info.catm_gpu_ttj = 95000;
 	tm_data.tj_info.catm_apu_ttj = 95000;
 	tm_data.tj_info.cpu_max_ttj = 95000;
 	tm_data.tj_info.gpu_max_ttj = 95000;
 	tm_data.tj_info.apu_max_ttj = 95000;
-	tm_data.tj_info.min_ttj = 63000;
+	tm_data.tj_info.min_ttj = clamp_ttj_floor(raw_min_ttj,
+		READ_ONCE(g_ttj_floor_mc));
+	tm_data.sw_ready = 1;
+	mutex_unlock(&ttj_param_lock);
+
+	ret = sysfs_create_group(kernel_kobj, &thermal_attr_group);
+	if (ret) {
+		mutex_lock(&ttj_param_lock);
+		tm_data.sw_ready = 0;
+		mutex_unlock(&ttj_param_lock);
+		dev_err(&pdev->dev, "failed to create thermal sysfs, ret=%d!\n", ret);
+		return ret;
+	}
+
+	therm_intf_debugfs_init();
 
 	return 0;
 }
 
 static int therm_intf_remove(struct platform_device *pdev)
 {
+	mutex_lock(&ttj_param_lock);
+	tm_data.sw_ready = 0;
+	mutex_unlock(&ttj_param_lock);
+
 	therm_intf_debugfs_exit();
 	sysfs_remove_group(kernel_kobj, &thermal_attr_group);
 
