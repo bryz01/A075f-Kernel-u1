@@ -3347,6 +3347,8 @@ static int __gpufreq_init_opp_table(struct platform_device *pdev)
 	g_gpu_base_volt = kcalloc(g_gpu.opp_num, sizeof(unsigned int), GFP_KERNEL);
 	if (!g_gpu_base_volt) {
 		GPUFREQ_LOGE("fail to alloc g_gpu_base_volt (ENOMEM)");
+		kfree(g_gpu.working_table);
+		g_gpu.working_table = NULL;
 		ret = GPUFREQ_ENOMEM;
 		goto done;
 	}
@@ -3382,6 +3384,10 @@ static int __gpufreq_init_opp_table(struct platform_device *pdev)
 		sizeof(struct gpufreq_sb_info), GFP_KERNEL);
 	if (!g_gpu.sb_table) {
 		GPUFREQ_LOGE("fail to alloc springboard table (ENOMEM)");
+		kfree(g_gpu_base_volt);
+		g_gpu_base_volt = NULL;
+		kfree(g_gpu.working_table);
+		g_gpu.working_table = NULL;
 		ret = GPUFREQ_ENOMEM;
 		goto done;
 	}
@@ -3399,10 +3405,12 @@ static void __iomem *__gpufreq_of_ioremap(const char *node_name, int idx)
 
 	node = of_find_compatible_node(NULL, NULL, node_name);
 
-	if (node)
+	if (node) {
 		base = of_iomap(node, idx);
-	else
+		of_node_put(node);
+	} else {
 		base = NULL;
+	}
 
 	return base;
 }
@@ -4069,6 +4077,14 @@ static int __gpufreq_pdrv_remove(struct platform_device *pdev)
 #if !GPUFREQ_SELF_CTRL_MTCMOS
 	kfree(g_mtcmos);
 #endif /* GPUFREQ_SELF_CTRL_MTCMOS */
+	if (g_apmixed_base) {
+		iounmap(g_apmixed_base);
+		g_apmixed_base = NULL;
+	}
+	if (g_mali_base) {
+		iounmap(g_mali_base);
+		g_mali_base = NULL;
+	}
 
 	return GPUFREQ_SUCCESS;
 }

@@ -763,13 +763,14 @@ int cpufreq_limit_probe(struct platform_device *pdev)
 	ret = sysfs_create_group(cpufreq_kobj, &cpufreq_limit_attr_group);
 	if (ret) {
 		pr_err("%s: create cpufreq object failed %d\n", __func__, ret);
-		goto probe_failed;
+		goto err_put_kobj;
 	}
 
 	ret = sysfs_create_group(cpufreq_kobj, &limit_param_attr_group);
 	if (ret) {
 		pr_err("%s: create cpufreq param object failed %d\n", __func__, ret);
-		goto probe_failed;
+		sysfs_remove_group(cpufreq_kobj, &cpufreq_limit_attr_group);
+		goto err_put_kobj;
 	}
 
 	mutex_lock(&ssrm_gate_lock);
@@ -779,8 +780,30 @@ int cpufreq_limit_probe(struct platform_device *pdev)
 	mutex_unlock(&ssrm_gate_lock);
 
 	pr_info("%s: done\n", __func__);
+	return 0;
 
+err_put_kobj:
+	kobject_put(cpufreq_kobj);
+	cpufreq_kobj = NULL;
 probe_failed:
+	{
+		int cpu, id;
+
+		for_each_possible_cpu(cpu) {
+			for (id = 0; id < DVFS_MAX_ID; id++) {
+				if (min_req[id] && freq_qos_request_active(&min_req[id][cpu]))
+					freq_qos_remove_request(&min_req[id][cpu]);
+				if (max_req[id] && freq_qos_request_active(&max_req[id][cpu]))
+					freq_qos_remove_request(&max_req[id][cpu]);
+			}
+		}
+		for (id = 0; id < DVFS_MAX_ID; id++) {
+			kfree(min_req[id]);
+			min_req[id] = NULL;
+			kfree(max_req[id]);
+			max_req[id] = NULL;
+		}
+	}
 	return ret;
 }
 
@@ -820,7 +843,9 @@ static int cpufreq_limit_remove(struct platform_device *pdev)
 	/* deallocation memory */
 	for (i = 0; i < DVFS_MAX_ID; i++) {
 		kfree(min_req[i]);
+		min_req[i] = NULL;
 		kfree(max_req[i]);
+		max_req[i] = NULL;
 	}
 
 	pr_info("%s: done\n", __func__);

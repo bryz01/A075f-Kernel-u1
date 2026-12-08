@@ -629,7 +629,7 @@ int gpuppm_set_limit(enum gpufreq_target target, enum gpuppm_limiter limiter,
 		ceiling_info, floor_info, &ceiling_idx, &floor_idx);
 	if (unlikely(ret)) {
 		GPUFREQ_LOGE("fail to convert limit info to OPP index (%d)", ret);
-		goto done;
+		goto done_unlock;
 	}
 
 	if (ceiling_idx == GPUPPM_RESET_IDX || ceiling_idx == GPUPPM_DEFAULT_IDX)
@@ -648,6 +648,7 @@ int gpuppm_set_limit(enum gpufreq_target target, enum gpuppm_limiter limiter,
 	/* update current OPP if necessary */
 	ret = __gpuppm_limit_effective(target);
 
+done_unlock:
 	mutex_unlock(&gpuppm_lock);
 
 done:

@@ -508,10 +508,12 @@ PROC_FOPS_RW(eem_sn_disable);
 PROC_FOPS_RO(eem_pull_data);
 PROC_FOPS_RW(eem_setclamp);
 
+static struct proc_dir_entry *g_eem_dir;
+static bool g_eem_ipi_registered;
+
 static int create_debug_fs(void)
 {
 	int i;
-	struct proc_dir_entry *eem_dir = NULL;
 
 	struct pentry {
 		const char *name;
@@ -532,10 +534,13 @@ static int create_debug_fs(void)
 		PROC_ENTRY(eem_dbg_repo),
 	};
 
-	eem_dir = proc_mkdir("eem", NULL);
+	g_eem_dir = proc_mkdir("eem", NULL);
+	if (!g_eem_dir)
+		return -ENOMEM;
+
 	for (i = 0; i < ARRAY_SIZE(eem_entries); i++) {
 		if (!proc_create(eem_entries[i].name, 0664,
-					eem_dir, eem_entries[i].fops)) {
+					g_eem_dir, eem_entries[i].fops)) {
 			pr_info("[%s]: create /proc/eem/%s failed\n",
 					__func__,
 					eem_entries[i].name);
@@ -557,16 +562,44 @@ int mtk_eem_init(struct platform_device *pdev)
 	} else
 		eemsn_log = ioremap(EEM_LOG_BASE, EEM_LOG_SIZE);
 
+	if (!eemsn_log)
+		return -ENOMEM;
+
 	eem_csram_base = eemsn_log;
 
 	err = mtk_ipi_register(get_mcupm_ipidev(), CH_S_EEMSN, NULL, NULL,
 		(void *)&ipi_ackdata);
 	if (err != 0) {
 		pr_info("%s error ret:%d\n", __func__, err);
+		iounmap(eemsn_log);
+		eemsn_log = NULL;
+		eem_csram_base = NULL;
 		return 0;
 	}
+	g_eem_ipi_registered = true;
 
-	return create_debug_fs();
+	err = create_debug_fs();
+	if (err)
+		mtk_eem_exit();
+
+	return err;
+}
+
+void mtk_eem_exit(void)
+{
+	if (g_eem_dir) {
+		proc_remove(g_eem_dir);
+		g_eem_dir = NULL;
+	}
+	if (g_eem_ipi_registered) {
+		mtk_ipi_unregister(get_mcupm_ipidev(), CH_S_EEMSN);
+		g_eem_ipi_registered = false;
+	}
+	if (eemsn_log) {
+		iounmap(eemsn_log);
+		eemsn_log = NULL;
+		eem_csram_base = NULL;
+	}
 }
 
 MODULE_DESCRIPTION("MTK CPU DVFS Platform Driver v0.1.1");

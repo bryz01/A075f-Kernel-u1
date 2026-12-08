@@ -490,6 +490,7 @@ void mtk_dp_inf_video_clock(struct mtk_dp_intf *dp_intf)
 			return;
 		}
 		clk_apmixed_base = of_iomap(node, 0);
+		of_node_put(node);
 		if (clk_apmixed_base == NULL) {
 			DDPPR_ERR("dp_intf [CLK_APMIXED] io map failed\n");
 			return;

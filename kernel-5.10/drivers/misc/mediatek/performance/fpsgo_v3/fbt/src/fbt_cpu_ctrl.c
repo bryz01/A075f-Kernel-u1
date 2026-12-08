@@ -555,13 +555,18 @@ int fbt_cpu_ctrl_init(void)
 		return -EFAULT;
 
 	fbt_cur_ceiling = kcalloc(policy_num,
-		sizeof(struct cpufreq_policy *), GFP_KERNEL);
+		sizeof(*fbt_cur_ceiling), GFP_KERNEL);
 	fbt_last_ceiling = kcalloc(policy_num,
-		sizeof(struct cpufreq_policy *), GFP_KERNEL);
+		sizeof(*fbt_last_ceiling), GFP_KERNEL);
 	fbt_final_ceiling = kcalloc(policy_num,
-		sizeof(struct freq_qos_request), GFP_KERNEL);
+		sizeof(*fbt_final_ceiling), GFP_KERNEL);
 	fbt_cur_floor = kcalloc(policy_num,
-		sizeof(struct freq_qos_request), GFP_KERNEL);
+		sizeof(*fbt_cur_floor), GFP_KERNEL);
+	if (!fbt_cur_ceiling || !fbt_last_ceiling ||
+	    !fbt_final_ceiling || !fbt_cur_floor) {
+		fbt_cpu_ctrl_exit();
+		return -ENOMEM;
+	}
 
 	for (i = 0; i < policy_num; i++) {
 		fbt_cur_ceiling[i] = fbt_max_freq[i];
@@ -571,13 +576,20 @@ int fbt_cpu_ctrl_init(void)
 	}
 
 	cpu_num = num_possible_cpus();
-	if (cpu_num <= 0)
+	if (cpu_num <= 0) {
+		fbt_cpu_ctrl_exit();
 		return -EFAULT;
+	}
 
 	cur_wall_time  =  kcalloc(cpu_num, sizeof(struct cpu_info), GFP_KERNEL);
 	cur_idle_time  =  kcalloc(cpu_num, sizeof(struct cpu_info), GFP_KERNEL);
 	prev_wall_time  =  kcalloc(cpu_num, sizeof(struct cpu_info), GFP_KERNEL);
 	prev_idle_time  =  kcalloc(cpu_num, sizeof(struct cpu_info), GFP_KERNEL);
+	if (!cur_wall_time || !cur_idle_time ||
+	    !prev_wall_time || !prev_idle_time) {
+		fbt_cpu_ctrl_exit();
+		return -ENOMEM;
+	}
 
 	for_each_possible_cpu(i) {
 		prev_wall_time[i].time = cur_wall_time[i].time = 0;
@@ -605,20 +617,37 @@ int fbt_cpu_ctrl_init(void)
 
 int fbt_cpu_ctrl_exit(void)
 {
+	if (g_psFbtCpuCtrlWorkQueue) {
+		destroy_workqueue(g_psFbtCpuCtrlWorkQueue);
+		g_psFbtCpuCtrlWorkQueue = NULL;
+	}
 	kfree(fbt_min_freq);
+	fbt_min_freq = NULL;
 	kfree(fbt_max_freq);
+	fbt_max_freq = NULL;
 	kfree(fbt_cpu_policy);
+	fbt_cpu_policy = NULL;
 	kfree(fbt_cpu_rq);
+	fbt_cpu_rq = NULL;
 	kfree(fbt_freq_min_notifier);
+	fbt_freq_min_notifier = NULL;
 
 	kfree(fbt_cur_ceiling);
+	fbt_cur_ceiling = NULL;
 	kfree(fbt_last_ceiling);
+	fbt_last_ceiling = NULL;
 	kfree(fbt_final_ceiling);
+	fbt_final_ceiling = NULL;
 	kfree(fbt_cur_floor);
+	fbt_cur_floor = NULL;
 	kfree(cur_wall_time);
+	cur_wall_time = NULL;
 	kfree(cur_idle_time);
+	cur_idle_time = NULL;
 	kfree(prev_wall_time);
+	prev_wall_time = NULL;
 	kfree(prev_idle_time);
+	prev_idle_time = NULL;
 
 	return 0;
 }

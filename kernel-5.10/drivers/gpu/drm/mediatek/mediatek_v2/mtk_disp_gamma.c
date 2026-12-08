@@ -252,7 +252,8 @@ static int mtk_gamma_write_12bit_lut_reg(struct mtk_ddp_comp *comp,
 		block_num = DISP_GAMMA_LUT_SIZE / DISP_GAMMA_BLOCK_SIZE;
 	} else {
 		DDPINFO("%s: g_gamma_data_mode is error\n", __func__);
-		return -1;
+		ret = -1;
+		goto gamma_write_lut_unlock;
 	}
 
 	if (readl(comp->regs + DISP_GAMMA_SHADOW_SRAM) & 0x2) {

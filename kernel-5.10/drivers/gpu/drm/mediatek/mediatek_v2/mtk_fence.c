@@ -369,7 +369,8 @@ static struct mtk_fence_buf_info *mtk_get_buf_info(void)
 		mtk_init_buf_info(info);
 	} else {
 		info = kzalloc(sizeof(struct mtk_fence_buf_info), GFP_KERNEL);
-		mtk_init_buf_info(info);
+		if (info)
+			mtk_init_buf_info(info);
 		MTK_FENCE_LOG("create new mtk_fence_buf_info node %p\n", info);
 	}
 	mutex_unlock(&fence_buffer_mutex);
@@ -799,6 +800,10 @@ struct mtk_fence_buf_info *mtk_fence_prepare_buf(struct drm_device *dev,
 	}
 
 	buf_info = mtk_get_buf_info();
+	if (!buf_info) {
+		DDPPR_ERR("alloc fence buf_info fail\n");
+		return NULL;
+	}
 	mutex_lock(&layer_info->sync_lock);
 	data.fence = MTK_INVALID_FENCE_FD;
 	data.value = ++(layer_info->fence_idx);
@@ -818,6 +823,9 @@ struct mtk_fence_buf_info *mtk_fence_prepare_buf(struct drm_device *dev,
 		buf_info->buf_hnd = mtk_drm_gem_ion_import_handle(buf->ion_fd);
 	if (buf_info->buf_hnd == NULL) {
 		DDPPR_ERR("import buf handle fail\n");
+		mutex_lock(&fence_buffer_mutex);
+		list_add_tail(&buf_info->list, &info_pool_head);
+		mutex_unlock(&fence_buffer_mutex);
 		return NULL;
 	}
 

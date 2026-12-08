@@ -859,9 +859,11 @@ int ccci_fsm_init(int md_id)
 	}
 	node = of_find_compatible_node(NULL, NULL,
 		"mediatek,mddriver");
-	if (node)
+	if (node) {
 		of_property_read_u32(node,
 			"mediatek,md_generation", &ctl->fsm_md_gen);
+		of_node_put(node);
+	}
 
 	ctl->md_id = md_id;
 	ctl->last_state = CCCI_FSM_INVALID;

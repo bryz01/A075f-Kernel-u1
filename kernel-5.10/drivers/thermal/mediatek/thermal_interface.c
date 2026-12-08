@@ -1139,17 +1139,24 @@ static int therm_intf_probe(struct platform_device *pdev)
 		cpu_np = of_cpu_device_node_get(cpu);
 		if (!cpu_np) {
 			dev_info(&pdev->dev, "Failed to get cpu %d device\n", cpu);
+			if (thermal_apu_mbox_base) {
+				iounmap(thermal_apu_mbox_base);
+				thermal_apu_mbox_base = NULL;
+			}
 			return -ENODEV;
 		}
 
 		ret = of_parse_phandle_with_args(cpu_np, "performance-domains",
 						 "#performance-domain-cells", 0,
 						 &args);
+		of_node_put(cpu_np);
 
-		if (ret < 0)
+		if (ret < 0) {
 			dev_err(tm_data.dev, "can't get cpu cluster by dts\n");
-
-		max_perf_domain = max(max_perf_domain, args.args[0]);
+		} else {
+			max_perf_domain = max(max_perf_domain, args.args[0]);
+			of_node_put(args.np);
+		}
 	}
 
 	tm_data.cpu_cluster_num = max_perf_domain + 1;
@@ -1174,6 +1181,10 @@ static int therm_intf_probe(struct platform_device *pdev)
 		mutex_lock(&ttj_param_lock);
 		tm_data.sw_ready = 0;
 		mutex_unlock(&ttj_param_lock);
+		if (thermal_apu_mbox_base) {
+			iounmap(thermal_apu_mbox_base);
+			thermal_apu_mbox_base = NULL;
+		}
 		dev_err(&pdev->dev, "failed to create thermal sysfs, ret=%d!\n", ret);
 		return ret;
 	}
@@ -1191,6 +1202,10 @@ static int therm_intf_remove(struct platform_device *pdev)
 
 	therm_intf_debugfs_exit();
 	sysfs_remove_group(kernel_kobj, &thermal_attr_group);
+	if (thermal_apu_mbox_base) {
+		iounmap(thermal_apu_mbox_base);
+		thermal_apu_mbox_base = NULL;
+	}
 
 	return 0;
 }
