@@ -12,3 +12,6 @@
 # Python caches (gen_build_config.py, tools/)
 __pycache__/
 *.pyc
+
+# Partition images used with tools/vendor_dlkm.py
+/vendor_dlkm*.img
