@@ -565,8 +565,11 @@ static int therm_jatm_probe(struct platform_device *pdev)
 
 		if (policy->cpu == cpu) {
 			j_policy = devm_kzalloc(dev, sizeof(*j_policy), GFP_KERNEL);
-			if (!j_policy)
-				return -ENOMEM;
+			if (!j_policy) {
+				cpufreq_cpu_put(policy);
+				ret = -ENOMEM;
+				goto err_free_policies;
+			}
 
 			j_policy->policy = policy;
 			j_policy->cpu = cpu;
@@ -578,17 +581,20 @@ static int therm_jatm_probe(struct platform_device *pdev)
 			if (ret < 0) {
 				dev_err(&pdev->dev, "%s: Fail to add freq constraint (%d)\n",
 					__func__, ret);
-				return ret;
+				cpufreq_cpu_put(policy);
+				goto err_free_policies;
 			}
 			list_add_tail(&j_policy->jatm_list, &jatm_policy_list);
 
+		} else {
+			cpufreq_cpu_put(policy);
 		}
 	}
 
 	ret = sysfs_create_group(kernel_kobj, &jatm_attr_group);
 	if (ret) {
 		dev_info(&pdev->dev, "failed to create thermal sysfs, ret=%d!\n", ret);
-		return ret;
+		goto err_free_policies;
 	}
 
 	j_info.max_budget = DEFAULT_JATM_INFINITE_BUDGET;
@@ -609,11 +615,34 @@ static int therm_jatm_probe(struct platform_device *pdev)
 	jatm_notify_fp = jatm_notify_fp_cb;
 
 	return 0;
+
+err_free_policies:
+	{
+		struct jatm_policy *j_policy_t;
+
+		list_for_each_entry_safe(j_policy, j_policy_t,
+					 &jatm_policy_list, jatm_list) {
+			freq_qos_remove_request(&j_policy->qos_req);
+			cpufreq_cpu_put(j_policy->policy);
+			list_del(&j_policy->jatm_list);
+		}
+	}
+	return ret;
 }
 
 static int therm_jatm_remove(struct platform_device *pdev)
 {
+	struct jatm_policy *j_policy, *j_policy_t;
+
+	jatm_notify_fp = NULL;
 	sysfs_remove_group(kernel_kobj, &jatm_attr_group);
+
+	list_for_each_entry_safe(j_policy, j_policy_t,
+				 &jatm_policy_list, jatm_list) {
+		freq_qos_remove_request(&j_policy->qos_req);
+		cpufreq_cpu_put(j_policy->policy);
+		list_del(&j_policy->jatm_list);
+	}
 
 	return 0;
 }

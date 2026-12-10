@@ -967,14 +967,20 @@ static int pbm_probe(struct platform_device *pdev)
 
 		if (policy->cpu == cpu) {
 			pbm_policy = kzalloc(sizeof(*pbm_policy), GFP_KERNEL);
-			if (!pbm_policy)
-				return -ENOMEM;
+			if (!pbm_policy) {
+				cpufreq_cpu_put(policy);
+				ret = -ENOMEM;
+				goto err_free_policies;
+			}
 
 			i = cpufreq_table_count_valid_entries(policy);
 			if (!i) {
 				pr_info("%s: CPUFreq table not found or has no valid entries\n",
 					 __func__);
-				return -ENODEV;
+				kfree(pbm_policy);
+				cpufreq_cpu_put(policy);
+				ret = -ENODEV;
+				goto err_free_policies;
 			}
 
 			pbm_policy->em = em_cpu_get(policy->cpu);
@@ -995,15 +1001,33 @@ static int pbm_probe(struct platform_device *pdev)
 			if (ret < 0) {
 				pr_notice("%s: Fail to add freq constraint (%d)\n",
 					__func__, ret);
-				return ret;
+				kfree(pbm_policy);
+				cpufreq_cpu_put(policy);
+				goto err_free_policies;
 			}
 			list_add_tail(&pbm_policy->cpu_pbm_list, &pbm_policy_list);
+		} else {
+			cpufreq_cpu_put(policy);
 		}
 	}
 
 	INIT_DELAYED_WORK(&poll_queue, pbm_thread_handle);
 	pbm_ctrl.pbm_drv_done = 1;
 
+	return ret;
+
+err_free_policies:
+	{
+		struct cpu_pbm_policy *pbm_policy_t;
+
+		list_for_each_entry_safe(pbm_policy, pbm_policy_t,
+					 &pbm_policy_list, cpu_pbm_list) {
+			freq_qos_remove_request(&pbm_policy->qos_req);
+			cpufreq_cpu_put(pbm_policy->policy);
+			list_del(&pbm_policy->cpu_pbm_list);
+			kfree(pbm_policy);
+		}
+	}
 	return ret;
 }
 

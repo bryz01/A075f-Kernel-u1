@@ -13,7 +13,12 @@
  * Include
  * ===============================================
  */
+#include <linux/err.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/jiffies.h>
+#include <linux/thermal.h>
 
 #include <gpufreq_v2.h>
 #include <gpufreq_debug.h>
@@ -37,9 +42,23 @@ static int __gpuppm_convert_limit_to_idx(enum gpufreq_target target, enum gpuppm
  * ===============================================
  */
 static DEFINE_MUTEX(gpuppm_lock);
+static DEFINE_MUTEX(gpuppm_therm_lock);
 static struct gpuppm_status g_gpu;
 static struct gpuppm_status g_stack;
 unsigned int g_gpueb_support;
+
+#define GPUPPM_THERMAL_CEIL_DEFAULT_MC	(85000)
+#define GPUPPM_THERMAL_CEIL_MIN_MC	(60000)
+#define GPUPPM_THERMAL_CEIL_MAX_MC	(95000)
+#define GPUPPM_THERMAL_HYST_MC		(2000)
+#define GPUPPM_THERMAL_POLL_MS		(500)
+
+static unsigned int g_gpu_thermal_ceiling_mc = GPUPPM_THERMAL_CEIL_DEFAULT_MC;
+static bool g_gpu_thermal_bypass;
+static bool g_gpu_last_sorted_bypass;
+static bool g_gpu_thermal_inited;
+static bool g_gpu_ppm_ready;
+static unsigned long g_gpu_thermal_last_jiffies;
 
 static struct gpuppm_limit_info g_gpu_limit_table[] = {
 	LIMITOP(LIMIT_SEGMENT, "SEGMENT", GPUPPM_PRIO_9,
@@ -132,6 +151,114 @@ static struct gpuppm_platform_fp platform_eb_fp = {};
  * Function Definition
  * ===============================================
  */
+/*
+ * Evaluate soc_max against g_gpu_thermal_ceiling_mc with 2 C hysteresis.
+ * Fail-safe: disables bypass if thermal zone cannot be read or ceiling == 0.
+ * Must NOT be called with gpuppm_lock held.
+ */
+static bool __gpuppm_update_thermal_gate(bool force)
+{
+	unsigned int ceiling = READ_ONCE(g_gpu_thermal_ceiling_mc);
+	struct thermal_zone_device *tz;
+	int temp_mc = 0;
+	int temp_ret = -ENODEV;
+	bool old_bypass, new_bypass, changed = false;
+
+	if (ceiling == 0) {
+		mutex_lock(&gpuppm_therm_lock);
+		if (g_gpu_thermal_bypass) {
+			WRITE_ONCE(g_gpu_thermal_bypass, false);
+			changed = true;
+		}
+		WRITE_ONCE(g_gpu_thermal_inited, true);
+		mutex_unlock(&gpuppm_therm_lock);
+		return changed;
+	}
+
+	if (!force && READ_ONCE(g_gpu_thermal_inited) &&
+	    time_before(jiffies, READ_ONCE(g_gpu_thermal_last_jiffies) +
+			msecs_to_jiffies(GPUPPM_THERMAL_POLL_MS)))
+		return false;
+
+	tz = thermal_zone_get_zone_by_name("soc_max");
+	if (!IS_ERR(tz))
+		temp_ret = thermal_zone_get_temp(tz, &temp_mc);
+
+	mutex_lock(&gpuppm_therm_lock);
+	ceiling = READ_ONCE(g_gpu_thermal_ceiling_mc);
+	old_bypass = g_gpu_thermal_bypass;
+
+	if (ceiling == 0 || temp_ret != 0) {
+		new_bypass = false;
+	} else if (old_bypass) {
+		new_bypass = (temp_mc < (int)ceiling);
+	} else {
+		new_bypass = g_gpu_thermal_inited ?
+			(temp_mc <= (int)ceiling - GPUPPM_THERMAL_HYST_MC) :
+			(temp_mc < (int)ceiling);
+	}
+
+	WRITE_ONCE(g_gpu_thermal_bypass, new_bypass);
+	WRITE_ONCE(g_gpu_thermal_last_jiffies, jiffies);
+	WRITE_ONCE(g_gpu_thermal_inited, true);
+	changed = (old_bypass != new_bypass);
+	mutex_unlock(&gpuppm_therm_lock);
+
+	if (changed)
+		GPUFREQ_LOGI("GPU thermal gate bypass=%d (soc_max=%d mC, ret=%d, ceiling=%u mC)",
+			new_bypass, temp_mc, temp_ret, ceiling);
+
+	return changed;
+}
+
+static int gpuppm_thermal_ceiling_set(const char *val,
+	const struct kernel_param *kp)
+{
+	unsigned int new_ceil = 0;
+	int ret;
+
+	ret = kstrtouint(val, 10, &new_ceil);
+	if (ret)
+		return ret;
+
+	if (new_ceil != 0 &&
+	    (new_ceil < GPUPPM_THERMAL_CEIL_MIN_MC ||
+	     new_ceil > GPUPPM_THERMAL_CEIL_MAX_MC))
+		return -EINVAL;
+
+	mutex_lock(&gpuppm_therm_lock);
+	WRITE_ONCE(g_gpu_thermal_ceiling_mc, new_ceil);
+	WRITE_ONCE(g_gpu_thermal_inited, false);
+	mutex_unlock(&gpuppm_therm_lock);
+
+	__gpuppm_update_thermal_gate(true);
+
+	mutex_lock(&gpuppm_lock);
+	if (g_gpu_ppm_ready && !g_gpueb_support && g_gpu.opp_num > 0) {
+		__gpuppm_sort_limit(TARGET_GPU);
+		__gpuppm_limit_effective(TARGET_GPU);
+	}
+	mutex_unlock(&gpuppm_lock);
+
+	return 0;
+}
+
+static int gpuppm_thermal_ceiling_get(char *buffer,
+	const struct kernel_param *kp)
+{
+	return scnprintf(buffer, PAGE_SIZE, "%u\n",
+		READ_ONCE(g_gpu_thermal_ceiling_mc));
+}
+
+static const struct kernel_param_ops gpuppm_thermal_ceiling_ops = {
+	.set = gpuppm_thermal_ceiling_set,
+	.get = gpuppm_thermal_ceiling_get,
+};
+module_param_cb(thermal_ceiling_mc, &gpuppm_thermal_ceiling_ops,
+	&g_gpu_thermal_ceiling_mc, 0644);
+MODULE_PARM_DESC(thermal_ceiling_mc,
+	"SoC temp ceiling in mC before GPU thermal limits apply (0=stock, 60000..95000, default 85000)");
+
 static void __gpuppm_sort_limit(enum gpufreq_target target)
 {
 	struct gpuppm_limit_info *limit_table = NULL;
@@ -142,6 +269,7 @@ static void __gpuppm_sort_limit(enum gpufreq_target target)
 	unsigned int cur_f_limiter = LIMIT_NUM;
 	unsigned int cur_c_priority = GPUPPM_PRIO_NONE;
 	unsigned int cur_f_priority = GPUPPM_PRIO_NONE;
+	bool bypass_thermal = READ_ONCE(g_gpu_thermal_bypass);
 	int i = 0;
 
 	if (target == TARGET_STACK) {
@@ -163,7 +291,12 @@ static void __gpuppm_sort_limit(enum gpufreq_target target)
 	}
 
 	/* sort ceiling among valid limiters except SEGMENT  */
+	g_gpu_last_sorted_bypass = bypass_thermal;
 	for (i = 1; i < LIMIT_NUM; i++) {
+		if (bypass_thermal &&
+		    (i == LIMIT_THERMAL_AP || i == LIMIT_THERMAL_EB))
+			continue;
+
 		/* skip default value and check enable */
 		if (limit_table[i].ceiling != GPUPPM_DEFAULT_IDX &&
 			limit_table[i].ceiling != max_oppidx &&
@@ -484,6 +617,11 @@ int gpuppm_set_limit(enum gpufreq_target target, enum gpuppm_limiter limiter,
 		opp_num = g_gpu.opp_num;
 	}
 
+	if (limiter == LIMIT_THERMAL_AP || limiter == LIMIT_THERMAL_EB)
+		__gpuppm_update_thermal_gate(true);
+	else
+		__gpuppm_update_thermal_gate(false);
+
 	mutex_lock(&gpuppm_lock);
 
 	/* convert input limit info to OPP index */
@@ -491,7 +629,7 @@ int gpuppm_set_limit(enum gpufreq_target target, enum gpuppm_limiter limiter,
 		ceiling_info, floor_info, &ceiling_idx, &floor_idx);
 	if (unlikely(ret)) {
 		GPUFREQ_LOGE("fail to convert limit info to OPP index (%d)", ret);
-		goto done;
+		goto done_unlock;
 	}
 
 	if (ceiling_idx == GPUPPM_RESET_IDX || ceiling_idx == GPUPPM_DEFAULT_IDX)
@@ -510,6 +648,7 @@ int gpuppm_set_limit(enum gpufreq_target target, enum gpuppm_limiter limiter,
 	/* update current OPP if necessary */
 	ret = __gpuppm_limit_effective(target);
 
+done_unlock:
 	mutex_unlock(&gpuppm_lock);
 
 done:
@@ -567,7 +706,12 @@ int gpuppm_limited_commit(enum gpufreq_target target, int oppidx)
 
 	GPUFREQ_TRACE_START("target=%d, oppidx=%d", target, oppidx);
 
+	__gpuppm_update_thermal_gate(false);
+
 	mutex_lock(&gpuppm_lock);
+
+	if (g_gpu_last_sorted_bypass != READ_ONCE(g_gpu_thermal_bypass))
+		__gpuppm_sort_limit(target);
 
 	/* fit to limited interval */
 	if (target == TARGET_STACK) {
@@ -632,6 +776,10 @@ int gpuppm_init(enum gpufreq_target target,
 		/* set basic limit at boot time */
 		gpuppm_set_limit(target, LIMIT_SEGMENT, max_oppidx, min_oppidx);
 		gpuppm_set_limit(target, LIMIT_SRAMRC, GPUPPM_KEEP_IDX, sramrc_vsafe);
+
+		mutex_lock(&gpuppm_lock);
+		g_gpu_ppm_ready = true;
+		mutex_unlock(&gpuppm_lock);
 
 		gpufreq_register_gpuppm_fp(&platform_ap_fp);
 	}

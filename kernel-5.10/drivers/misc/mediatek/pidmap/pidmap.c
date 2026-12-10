@@ -127,6 +127,7 @@ static void mtk_pidmap_deinit(void)
 		if (interests[i].init) {
 			tracepoint_probe_unregister(interests[i].tp,
 						    interests[i].func, NULL);
+			interests[i].init = false;
 		}
 	}
 }
@@ -147,6 +148,8 @@ static int mtk_pidmap_init_map(void)
 			pr_info("Error: %s not found\n", interests[i].name);
 			/* Unload previously loaded */
 			mtk_pidmap_deinit();
+			kfree(mtk_pidmap);
+			mtk_pidmap = NULL;
 			return -EINVAL;
 		}
 
@@ -263,7 +266,7 @@ static ssize_t mtk_pidmap_proc_write(struct file *file, const char *buf,
 
 	ret = copy_from_user(mtk_pidmap_proc_cmd_buf, buf, count);
 
-	if (ret < 0)
+	if (ret)
 		goto err;
 
 	if (mtk_pidmap_proc_cmd_buf[0] == '0') {
@@ -339,6 +342,7 @@ static int __init mtk_pidmap_init(void)
 
 static void __exit mtk_pidmap_exit(void)
 {
+	mtk_pidmap_deinit();
 	proc_remove(mtk_pidmap_proc_entry);
 }
 

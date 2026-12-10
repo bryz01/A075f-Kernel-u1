@@ -96,4 +96,5 @@ enum mcucfg_ver {
 };
 
 extern int mtk_eem_init(struct platform_device *pdev);
+extern void mtk_eem_exit(void);
 

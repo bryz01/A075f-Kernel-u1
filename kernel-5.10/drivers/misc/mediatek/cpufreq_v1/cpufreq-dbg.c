@@ -571,6 +571,9 @@ static ssize_t phyvolt_proc_write(struct file *file,
 }
 PROC_FOPS_RW(phyvolt);
 
+static struct proc_dir_entry *g_cpuhvfs_dir;
+static bool g_dvfs_ipi_registered;
+
 static int create_cpufreq_debug_fs(void)
 {
 	struct proc_dir_entry *dir = NULL;
@@ -605,6 +608,7 @@ static int create_cpufreq_debug_fs(void)
 								__func__);
 		return -ENOMEM;
 	}
+	g_cpuhvfs_dir = dir;
 
 	for (i = 0; i < ARRAY_SIZE(entries)-1; i++) {
 		if (!proc_create_data
@@ -650,22 +654,35 @@ static int mtk_cpuhvfs_init(void)
 	pdev = of_find_device_by_node(hvfs_node);
 	if (pdev == NULL) {
 		pr_notice("failed to find pdev @ %s\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_put_hvfs;
 	}
 
 	usram_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!usram_res) {
+		pr_notice("failed to get usram resource @ %s\n", __func__);
+		ret = -EINVAL;
+		goto err_unmap;
+	}
 	usram_base = ioremap(usram_res->start, resource_size(usram_res));
 	if (usram_base == NULL) {
 		pr_notice("failed to map usram_base @ %s\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_unmap;
 	}
 	usram_repo_num = (resource_size(usram_res) / sizeof(u32));
 
 	csram_res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+	if (!csram_res) {
+		pr_notice("failed to get csram resource @ %s\n", __func__);
+		ret = -EINVAL;
+		goto err_unmap;
+	}
 	csram_base = ioremap(csram_res->start, resource_size(csram_res));
 	if (csram_base == NULL) {
 		pr_notice("failed to map csram_base @ %s\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_unmap;
 	}
 
 	dbg_repo_num = (resource_size(csram_res) / sizeof(u32));
@@ -681,29 +698,35 @@ static int mtk_cpuhvfs_init(void)
 	ret = of_property_count_u32_elems(hvfs_node, PLL_CONFIG_PROP_NAME);
 	if (ret < 0) {
 		pr_notice("failed to get num_cluster @ %s\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_unmap;
 	}
 	g_num_cluster = ret;
 	ret = of_property_count_u32_elems(hvfs_node, CLK_DIV_PROP_NAME);
 	if (ret != g_num_cluster) {
 		pr_notice("clk-div size is not aligned@ %s\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_unmap;
 	}
 
 	//get APMIXED_BASE & MCUCFG_BASE
 	apmixed_node = of_parse_phandle(hvfs_node, APMIXED_BASE_PROP_NAME, 0);
 	if (apmixed_node == NULL) {
 		pr_notice("failed to get apmixed base @ %s\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_unmap;
 	}
 	apmixed_base = of_iomap(apmixed_node, 0);
+	of_node_put(apmixed_node);
 
 	mcucfg_node = of_parse_phandle(hvfs_node, MCUCFG_BASE_PROP_NAME, 0);
 	if (mcucfg_node == NULL) {
 		pr_notice("failed to get mcucfg base @ %s\n", __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_unmap;
 	}
 	mcucfg_base = of_iomap(mcucfg_node, 0);
+	of_node_put(mcucfg_node);
 
 	for (i = 0; i < g_num_cluster; i++) {
 		of_property_read_u32_index(hvfs_node,
@@ -722,7 +745,8 @@ static int mtk_cpuhvfs_init(void)
 	ret = of_property_count_u32_elems(hvfs_node, TBL_OFF_PROP_NAME);
 	if (ret != g_num_cluster) {
 		pr_notice("only get %d opp offset@ %s\n", ret, __func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto err_unmap;
 	}
 	for (i = 0; i < g_num_cluster; i++)
 		of_property_read_u32_index(hvfs_node, TBL_OFF_PROP_NAME, i, &cluster_off[i]);
@@ -741,6 +765,8 @@ static int mtk_cpuhvfs_init(void)
 			vprocs_step[i] = 0; /* default value */
 	}
 
+	of_node_put(hvfs_node);
+
 	create_cpufreq_debug_fs();
 #ifdef EEM_DBG
 	ret = mtk_eem_init(pdev);
@@ -749,12 +775,64 @@ static int mtk_cpuhvfs_init(void)
 #endif
 	ret = mtk_ipi_register(get_mcupm_ipidev(), CH_S_CPU_DVFS, NULL, NULL,
 		(void *)&dvfs_ackdata);
+	if (ret == 0)
+		g_dvfs_ipi_registered = true;
+	put_device(&pdev->dev);
 	return 0;
+
+err_unmap:
+	if (mcucfg_base) {
+		iounmap(mcucfg_base);
+		mcucfg_base = NULL;
+	}
+	if (apmixed_base) {
+		iounmap(apmixed_base);
+		apmixed_base = NULL;
+	}
+	if (csram_base) {
+		iounmap(csram_base);
+		csram_base = NULL;
+	}
+	if (usram_base) {
+		iounmap(usram_base);
+		usram_base = NULL;
+	}
+	put_device(&pdev->dev);
+err_put_hvfs:
+	of_node_put(hvfs_node);
+	return ret;
 }
 module_init(mtk_cpuhvfs_init)
 
 static void mtk_cpuhvfs_exit(void)
 {
+	if (g_dvfs_ipi_registered) {
+		mtk_ipi_unregister(get_mcupm_ipidev(), CH_S_CPU_DVFS);
+		g_dvfs_ipi_registered = false;
+	}
+#ifdef EEM_DBG
+	mtk_eem_exit();
+#endif
+	if (g_cpuhvfs_dir) {
+		proc_remove(g_cpuhvfs_dir);
+		g_cpuhvfs_dir = NULL;
+	}
+	if (mcucfg_base) {
+		iounmap(mcucfg_base);
+		mcucfg_base = NULL;
+	}
+	if (apmixed_base) {
+		iounmap(apmixed_base);
+		apmixed_base = NULL;
+	}
+	if (csram_base) {
+		iounmap(csram_base);
+		csram_base = NULL;
+	}
+	if (usram_base) {
+		iounmap(usram_base);
+		usram_base = NULL;
+	}
 }
 module_exit(mtk_cpuhvfs_exit);
 

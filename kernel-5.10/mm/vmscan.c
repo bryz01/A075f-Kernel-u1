@@ -183,9 +183,11 @@ struct scan_control {
 #endif
 
 /*
- * From 0 .. 200.  Higher means more swappy.
+ * From 0 .. 200.  Higher means more swappy. Prefer ZRAM-backed anonymous
+ * reclaim on the memory-constrained A17 target; Android init can override
+ * this default through /proc/sys/vm/swappiness.
  */
-int vm_swappiness = 60;
+int vm_swappiness = 100;
 
 #define DEF_KSWAPD_THREADS_PER_NODE 1
 static int kswapd_threads = DEF_KSWAPD_THREADS_PER_NODE;

@@ -13,6 +13,7 @@
  * Include
  * ===============================================
  */
+#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/ioport.h>
@@ -183,6 +184,14 @@ static unsigned int g_aging_load;
 static unsigned int g_mcl50_load;
 static enum gpufreq_dvfs_state g_dvfs_state;
 static DEFINE_MUTEX(gpufreq_lock);
+
+#define GPUFREQ_UV_MIN_STEPS    (-20)   /* -125.00 mV (-20 * 6.25 mV PMIC step) */
+#define GPUFREQ_UV_MAX_STEPS    (0)     /* 0 mV (stock, no overvolt) */
+#define GPUFREQ_UV_MIN_VOLT     (VSRAM_FIXED_VOLT - MAX_BUCK_DIFF) /* 550.00 mV */
+
+static unsigned int *g_gpu_base_volt;
+static int g_gpu_uv_steps;
+static bool g_gpu_uv_ready;
 
 static struct gpufreq_platform_fp platform_ap_fp = {
 	.bringup = __gpufreq_bringup,
@@ -2765,6 +2774,40 @@ static void __gpufreq_interpolate_volt(void)
 	mutex_unlock(&gpufreq_lock);
 }
 
+/* Recompute working table voltages from post-AVS baseline (caller holds gpufreq_lock) */
+static void __gpufreq_recalc_working_volt_locked(unsigned int apply_aging, int uv_steps)
+{
+	int i = 0;
+	int volt = 0;
+	int uv_delta = uv_steps * PMIC_STEP;
+
+	if (!g_gpu.working_table || !g_gpu_base_volt)
+		return;
+
+	for (i = 0; i < g_gpu.opp_num; i++) {
+		volt = (int)g_gpu_base_volt[i];
+		if (apply_aging)
+			volt -= (int)g_gpu.working_table[i].vaging;
+		volt += uv_delta;
+		if (volt < (int)GPUFREQ_UV_MIN_VOLT)
+			volt = (int)GPUFREQ_UV_MIN_VOLT;
+		if (volt > (int)g_gpu_base_volt[i])
+			volt = (int)g_gpu_base_volt[i];
+
+		g_gpu.working_table[i].volt = (unsigned int)volt;
+		g_gpu.working_table[i].vsram =
+			__gpufreq_get_vsram_by_vgpu((unsigned int)volt);
+
+		GPUFREQ_LOGD("recalc GPU[%02d] aging=%u uv_steps=%d vgpu=%u vsram=%u",
+			i, apply_aging, uv_steps,
+			g_gpu.working_table[i].volt, g_gpu.working_table[i].vsram);
+	}
+
+	if (g_gpu.sb_table)
+		__gpufreq_set_springboard();
+	__gpufreq_measure_power();
+}
+
 /* API: apply aging volt diff to working table */
 static void __gpufreq_apply_aging(unsigned int apply_aging)
 {
@@ -2774,18 +2817,7 @@ static void __gpufreq_apply_aging(unsigned int apply_aging)
 
 	mutex_lock(&gpufreq_lock);
 
-	for (i = 0; i < g_gpu.opp_num; i++) {
-		if (apply_aging)
-			g_gpu.working_table[i].volt -= g_gpu.working_table[i].vaging;
-		else
-			g_gpu.working_table[i].volt += g_gpu.working_table[i].vaging;
-
-		g_gpu.working_table[i].vsram =
-			__gpufreq_get_vsram_by_vgpu(g_gpu.working_table[i].volt);
-
-		GPUFREQ_LOGD("apply Vaging: %d, GPU[%02d] vgpu: %d, Vsram: %d",
-			apply_aging, i, g_gpu.working_table[i].volt, g_gpu.working_table[i].vsram);
-	}
+	__gpufreq_recalc_working_volt_locked(apply_aging, g_gpu_uv_steps);
 
 	for (i = 0; i < signed_opp_num; i++) {
 		if (apply_aging)
@@ -2796,9 +2828,6 @@ static void __gpufreq_apply_aging(unsigned int apply_aging)
 		g_gpu.signed_table[i].vsram =
 			__gpufreq_get_vsram_by_vgpu(g_gpu.signed_table[i].volt);
 	}
-
-
-	//__gpufreq_set_springboard();
 
 	mutex_unlock(&gpufreq_lock);
 
@@ -3281,10 +3310,10 @@ static int __gpufreq_init_opp_table(struct platform_device *pdev)
 	int i = 0, j = 0;
 	int ret = GPUFREQ_SUCCESS;
 
-	/* init working OPP range */
+	/* init working OPP range (unlock stock-signed 1100 MHz OPP 0 with AVS intact) */
 	segment_id = g_gpu.segment_id;
 	if (segment_id == MT6789_SEGMENT)
-		g_gpu.segment_upbound = 7;
+		g_gpu.segment_upbound = 0;
 	else
 		g_gpu.segment_upbound = 0;
 	g_gpu.segment_lowbound = SIGNED_OPP_GPU_NUM - 1;
@@ -3315,6 +3344,15 @@ static int __gpufreq_init_opp_table(struct platform_device *pdev)
 		goto done;
 	}
 
+	g_gpu_base_volt = kcalloc(g_gpu.opp_num, sizeof(unsigned int), GFP_KERNEL);
+	if (!g_gpu_base_volt) {
+		GPUFREQ_LOGE("fail to alloc g_gpu_base_volt (ENOMEM)");
+		kfree(g_gpu.working_table);
+		g_gpu.working_table = NULL;
+		ret = GPUFREQ_ENOMEM;
+		goto done;
+	}
+
 	for (i = 0; i < g_gpu.opp_num; i++) {
 		j = i + g_gpu.segment_upbound;
 		g_gpu.working_table[i].freq = g_gpu.signed_table[j].freq;
@@ -3323,6 +3361,7 @@ static int __gpufreq_init_opp_table(struct platform_device *pdev)
 		g_gpu.working_table[i].posdiv = g_gpu.signed_table[j].posdiv;
 		g_gpu.working_table[i].vaging = g_gpu.signed_table[j].vaging;
 		g_gpu.working_table[i].power = g_gpu.signed_table[j].power;
+		g_gpu_base_volt[i] = g_gpu.signed_table[j].volt;
 
 		GPUFREQ_LOGD("GPU[%02d] Freq: %d, Volt: %d, Vsram: %d, Vaging: %d",
 			i, g_gpu.working_table[i].freq, g_gpu.working_table[i].volt,
@@ -3331,6 +3370,11 @@ static int __gpufreq_init_opp_table(struct platform_device *pdev)
 
 	if (g_aging_enable)
 		__gpufreq_apply_aging(true);
+	else if (g_gpu_uv_steps) {
+		mutex_lock(&gpufreq_lock);
+		__gpufreq_recalc_working_volt_locked(false, g_gpu_uv_steps);
+		mutex_unlock(&gpufreq_lock);
+	}
 
 	/* set power info to working table */
 	__gpufreq_measure_power();
@@ -3340,6 +3384,10 @@ static int __gpufreq_init_opp_table(struct platform_device *pdev)
 		sizeof(struct gpufreq_sb_info), GFP_KERNEL);
 	if (!g_gpu.sb_table) {
 		GPUFREQ_LOGE("fail to alloc springboard table (ENOMEM)");
+		kfree(g_gpu_base_volt);
+		g_gpu_base_volt = NULL;
+		kfree(g_gpu.working_table);
+		g_gpu.working_table = NULL;
 		ret = GPUFREQ_ENOMEM;
 		goto done;
 	}
@@ -3357,10 +3405,12 @@ static void __iomem *__gpufreq_of_ioremap(const char *node_name, int idx)
 
 	node = of_find_compatible_node(NULL, NULL, node_name);
 
-	if (node)
+	if (node) {
 		base = of_iomap(node, idx);
-	else
+		of_node_put(node);
+	} else {
 		base = NULL;
+	}
 
 	return base;
 }
@@ -3858,6 +3908,10 @@ static int __gpufreq_pdrv_probe(struct platform_device *pdev)
 		goto done;
 	}
 
+	mutex_lock(&gpufreq_lock);
+	g_gpu_uv_ready = true;
+	mutex_unlock(&gpufreq_lock);
+
 	/* power off after init first OPP index */
 	if (__gpufreq_power_ctrl_enable())
 		__gpufreq_power_control(POWER_OFF);
@@ -3897,9 +3951,118 @@ done:
 	return ret;
 }
 
+/* API: runtime GPU voltage offset in 6.25 mV PMIC steps (-20..0, default 0) */
+static int __gpufreq_uv_steps_set(const char *val, const struct kernel_param *kp)
+{
+	int new_steps = 0, old_steps = 0;
+	int ret = 0, pwr_ret = 0;
+	int cur_idx = 0;
+	int uv_mv_x100 = 0, uv_abs_x100 = 0;
+	unsigned int target_volt = 0, target_vsram = 0;
+
+	ret = kstrtoint(val, 10, &new_steps);
+	if (ret)
+		return ret;
+
+	if (new_steps < GPUFREQ_UV_MIN_STEPS || new_steps > GPUFREQ_UV_MAX_STEPS)
+		return -EINVAL;
+
+	mutex_lock(&gpufreq_lock);
+	if (g_gpueb_support) {
+		mutex_unlock(&gpufreq_lock);
+		return -EOPNOTSUPP;
+	}
+	if (!g_gpu_uv_ready) {
+		g_gpu_uv_steps = new_steps;
+		mutex_unlock(&gpufreq_lock);
+		return 0;
+	}
+	if (new_steps == g_gpu_uv_steps) {
+		mutex_unlock(&gpufreq_lock);
+		return 0;
+	}
+	mutex_unlock(&gpufreq_lock);
+
+	pwr_ret = __gpufreq_power_control(POWER_ON);
+	if (unlikely(pwr_ret < 0)) {
+		GPUFREQ_LOGE("fail to power on GPU for UV update (%d)", pwr_ret);
+		return -EIO;
+	}
+
+	mutex_lock(&gpufreq_lock);
+	if (!g_gpu_uv_ready) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (g_dvfs_state & (DVFS_DEBUG_KEEP | DVFS_AGING_KEEP)) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
+	old_steps = g_gpu_uv_steps;
+	g_gpu_uv_steps = new_steps;
+	__gpufreq_recalc_working_volt_locked(g_aging_enable, new_steps);
+
+	cur_idx = g_gpu.cur_oppidx;
+	if (cur_idx >= 0 && cur_idx < g_gpu.opp_num) {
+		target_volt = g_gpu.working_table[cur_idx].volt;
+		target_vsram = g_gpu.working_table[cur_idx].vsram;
+		if (g_gpu.cur_volt != target_volt) {
+			ret = __gpufreq_volt_scale_gpu(
+				g_gpu.cur_volt, target_volt,
+				g_gpu.cur_vsram, target_vsram);
+			if (unlikely(ret)) {
+				GPUFREQ_LOGE("fail to scale GPU volt for UV (%u->%u): %d",
+					g_gpu.cur_volt, target_volt, ret);
+				g_gpu_uv_steps = old_steps;
+				__gpufreq_recalc_working_volt_locked(g_aging_enable, old_steps);
+				ret = -EIO;
+				goto out_unlock;
+			}
+		}
+	}
+
+	uv_mv_x100 = new_steps * PMIC_STEP;
+	uv_abs_x100 = uv_mv_x100 < 0 ? -uv_mv_x100 : uv_mv_x100;
+	GPUFREQ_LOGI("set GPU volt_offset_steps=%d (%d.%02d mV), OPP[%02d] vgpu=%u vsram=%u",
+		new_steps, uv_mv_x100 / 100, uv_abs_x100 % 100,
+		cur_idx, g_gpu.cur_volt, g_gpu.cur_vsram);
+
+out_unlock:
+	mutex_unlock(&gpufreq_lock);
+	__gpufreq_power_control(POWER_OFF);
+
+	return ret;
+}
+
+static int __gpufreq_uv_steps_get(char *buffer, const struct kernel_param *kp)
+{
+	int steps = 0;
+
+	mutex_lock(&gpufreq_lock);
+	steps = g_gpu_uv_steps;
+	mutex_unlock(&gpufreq_lock);
+
+	return scnprintf(buffer, PAGE_SIZE, "%d\n", steps);
+}
+
+static const struct kernel_param_ops gpufreq_uv_steps_ops = {
+	.set = __gpufreq_uv_steps_set,
+	.get = __gpufreq_uv_steps_get,
+};
+module_param_cb(volt_offset_steps, &gpufreq_uv_steps_ops, &g_gpu_uv_steps, 0644);
+MODULE_PARM_DESC(volt_offset_steps,
+	"GPU voltage offset in 6.25 mV PMIC steps (-20..0, default 0; floor 550 mV)");
+
 /* API: gpufreq driver remove */
 static int __gpufreq_pdrv_remove(struct platform_device *pdev)
 {
+	mutex_lock(&gpufreq_lock);
+	g_gpu_uv_ready = false;
+	kfree(g_gpu_base_volt);
+	g_gpu_base_volt = NULL;
+	mutex_unlock(&gpufreq_lock);
+
 #if !GPUFREQ_SELF_CTRL_MTCMOS
 	dev_pm_domain_detach(g_mtcmos->mfg3_dev, true);
 	dev_pm_domain_detach(g_mtcmos->mfg2_dev, true);
@@ -3914,6 +4077,14 @@ static int __gpufreq_pdrv_remove(struct platform_device *pdev)
 #if !GPUFREQ_SELF_CTRL_MTCMOS
 	kfree(g_mtcmos);
 #endif /* GPUFREQ_SELF_CTRL_MTCMOS */
+	if (g_apmixed_base) {
+		iounmap(g_apmixed_base);
+		g_apmixed_base = NULL;
+	}
+	if (g_mali_base) {
+		iounmap(g_mali_base);
+		g_mali_base = NULL;
+	}
 
 	return GPUFREQ_SUCCESS;
 }
