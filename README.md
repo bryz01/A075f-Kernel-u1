@@ -1,4 +1,14 @@
-# A175f-V-u1
+# HeliosKernel — Galaxy A07 (SM-A075F / MT6789)
+
+This build targets the 4 GB RAM configuration. Its memory profile uses a
+ZRAM-friendly swap default (`vm.swappiness=100`, `page_cluster=0`) and earlier
+writeback thresholds (`dirty_background_ratio=5`, `vm_dirty_ratio=15`). Android
+init may override runtime VM sysctls after boot.
+
+CPU/GPU changes already in this branch retain the `schedutil` governor and
+Cortex-A76 tuning, expose CPU/GPU voltage offsets with a stock-voltage default,
+and enable the stock-signed 1100 MHz GPU OPP while preserving AVS and the
+85 °C thermal ceiling.
 
 ########################################################################################################
 1. How to Build
