@@ -1,0 +1,14 @@
+# Build output of build_kernel.sh (kernel/build/build.sh)
+/out/
+
+# Samsung/AOSP toolchain package unpacked (or symlinked) next to build_kernel.sh
+/prebuilts
+/kernel/prebuilts
+/kernel/prebuilts-master
+
+# Stray symlink kernel/build/_setup_env.sh leaves behind when a host tool is missing
+/kernel/host_tools
+
+# Python caches (gen_build_config.py, tools/)
+__pycache__/
+*.pyc

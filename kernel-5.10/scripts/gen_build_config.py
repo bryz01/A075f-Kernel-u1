@@ -1,7 +1,6 @@
+#!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (c) 2020 Mediatek Inc.
-
-#!/usr/bin/env python
 
 from __future__ import print_function
 from argparse import ArgumentParser, FileType, ArgumentDefaultsHelpFormatter
@@ -71,12 +70,16 @@ def main(**args):
     if kernel_defconfig:
         project_defconfig_name = kernel_defconfig
         pattern_project = re.compile(r'^(.+)_defconfig$')
-        project = pattern_project.match(kernel_defconfig).group(1).strip()
+        result = pattern_project.match(kernel_defconfig)
+        if not result:
+            print('Error: --kernel-defconfig must be named <project>_defconfig, got ' + kernel_defconfig)
+            sys.exit(2)
+        project = result.group(1).strip()
     else:
         project_defconfig_name = '%s_defconfig' % (project)
     defconfig_dir = ''
     if os.path.exists('%s/arch/arm/configs/%s' % (abs_kernel_dir, project_defconfig_name)):
-        defconfig_dir = 'arch/arm/comfigs'
+        defconfig_dir = 'arch/arm/configs'
     elif os.path.exists('%s/arch/arm64/configs/%s' % (abs_kernel_dir, project_defconfig_name)):
         defconfig_dir = 'arch/arm64/configs'
     else:
