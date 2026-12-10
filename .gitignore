@@ -13,5 +13,6 @@
 __pycache__/
 *.pyc
 
-# Partition images used with tools/vendor_dlkm.py
+# Partition images used with tools/vendor_modules.py
 /vendor_dlkm*.img
+/vendor_boot*.img

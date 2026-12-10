@@ -14,12 +14,17 @@ RAM model.
 | Network | TCP BBR as the default congestion control (CUBIC stays available) | kernel image |
 | Crypto | ARMv8 crypto-extension GHASH (GCM) and CCM, arm64-optimised SHA-512, LZ4HC | kernel image |
 | Compiler | `-mtune=cortex-a76` | image and modules |
+| Input | The two functions the stock input booster needs are exported, so the stock touch boost loads as it does with the stock kernel | kernel image |
 | GPU | Stock-signed 1100 MHz OPP enabled, undervolt parameter (default 0 = stock voltage), AVS kept | `mtk_gpufreq_mt6789.ko` |
 | CPU | Per-bank EEM voltage offset under `/proc/eem` (default 0 = stock voltage) | `cpuhvfs.ko` |
 | Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
 | Fixes | Leak and error-path fixes in PBM, JATM, FPSGO, EEM/cpufreq debug and a few other drivers | their modules |
 
 Android init may override the VM sysctls after boot.
+
+`cpuhvfs.ko`, `cpufreq_limit.ko` and the JATM and FPSGO drivers are not part
+of the A07 firmware, so their rows do not apply to this phone as it is (see
+"Installing rebuilt modules").
 
 ### Kernel image versus modules
 
@@ -34,6 +39,8 @@ module that ships in `vendor_boot` / `vendor_dlkm`, not in the kernel image.
 Since the stock modules normally stay in use, the image has to remain binary
 compatible with them (the KMI). `tools/kmi_guard.conf` lists the options this
 depends on, and the build stops if one of them is wrong.
+`tools/vendor_modules.py check` tests the finished build against the stock
+module images themselves.
 
 ### Things to know before flashing
 
@@ -170,66 +177,72 @@ This removes `out/`. There is no Makefile at the top of this repository, so
 ## Installing rebuilt modules
 
 The module rows of "What is changed" need the rebuilt `.ko` files on the
-phone. The Galaxy A07 keeps its modules in two places:
+phone. The Galaxy A07 keeps its modules in two images. The numbers are those
+of firmware A075FXXU1AYG5:
 
-* `vendor_dlkm`, a partition of its own with an EROFS filesystem. Android
-  loads the modules named in its `lib/modules/modules.load` after the
-  partition is mounted. Firmware A075FXXU1AYG5 has 197 modules there.
-* The ramdisk of `vendor_boot`, for everything that has to be loaded before a
-  partition can be mounted. 40 of those modules are needed by modules in
-  `vendor_dlkm`.
+* The ramdisk of `vendor_boot`: 212 modules. First-stage init loads 187 of
+  them on a normal boot. Recovery mode and fastbootd use the same ramdisk,
+  with the kernel of the `recovery` partition instead of the one in `boot`,
+  and load 208.
+* `vendor_dlkm`, a logical partition inside `super` with an EROFS filesystem:
+  197 modules, loaded once the partitions are mounted. 25 modules are in both
+  images; a normal boot takes them from `vendor_dlkm`.
 
-The modules this tree changes, and where firmware A075FXXU1AYG5 has them:
+Where the modules that this tree changes are:
 
-| Module | Changed source | Location on the phone |
+| Module | Changed source | On the phone |
 |---|---|---|
 | `mtk_gpufreq_mt6789.ko` | `gpufreq_mt6789.c`, `gpuppm.c` | `vendor_dlkm` |
 | `thermal_interface.ko` | `thermal_interface.c` | `vendor_dlkm` |
-| `mtk_pbm.ko` | `mtk_pbm.c` | `vendor_dlkm` |
+| `mtk_pbm.ko` | `mtk_pbm.c` | `vendor_dlkm`; the copy in the ramdisk is only loaded in recovery mode |
 | `ccci_md_all.ko` | `eccci/fsm/ccci_fsm.c` | `vendor_dlkm` |
-| `mediatek-drm.ko` | `mtk_disp_gamma.c`, `mtk_dp_intf.c`, `mtk_fence.c` | not in `vendor_dlkm`, needed by 3 modules there: `vendor_boot` ramdisk |
-| `mtk_fpsgo.ko` | `fpsgo_v3/fbt/src/fbt_cpu_ctrl.c` | not in `vendor_dlkm`, needed by `fpsgo.ko` there: `vendor_boot` ramdisk |
-| `cpufreq_limit.ko` | `cpufreq_limit.c` | not in `vendor_dlkm`, no module there needs it |
-| `cpuhvfs.ko` | `cpufreq_v1/eem-dbg.c`, `cpufreq-dbg.c` | not in `vendor_dlkm` (which has the lite variant, `cpudvfs.ko`), no module there needs it |
-| `thermal_jatm.ko` | `thermal_jatm.c` | not in `vendor_dlkm`, no module there needs it |
-| `pidmap.ko` | `pidmap.c` | not in `vendor_dlkm`, no module there needs it |
-| `clk-fmeter-mt6789.ko` | `clk-fmeter-mt6789.c` | not in `vendor_dlkm`, no module there needs it |
+| `pidmap.ko` | `pidmap.c` | `vendor_boot` ramdisk |
+| `clk-fmeter-mt6789.ko` | `clk-fmeter-mt6789.c` | `vendor_boot` ramdisk |
+| `mediatek-drm.ko` | `mtk_disp_gamma.c`, `mtk_dp_intf.c`, `mtk_fence.c` | `vendor_boot` ramdisk; the rebuilt module does not fit the stock modules around it |
+| `cpufreq_limit.ko` | `cpufreq_limit.c` | in neither image |
+| `thermal_jatm.ko` | `thermal_jatm.c` | in neither image |
+| `mtk_fpsgo.ko` | `fpsgo_v3/fbt/src/fbt_cpu_ctrl.c` | in neither image |
+| `cpuhvfs.ko` | `cpufreq_v1/eem-dbg.c`, `cpufreq-dbg.c` | in neither image (`vendor_dlkm` has the lite variant, `cpudvfs.ko`) |
 
-For the last five the `vendor_dlkm` image cannot tell whether the phone has
-them in the `vendor_boot` ramdisk or does not ship them at all. The phone can.
-In a root shell,
+The firmware does not have the last four drivers, so on this phone the
+changes to them do nothing unless the module is brought to the phone
+separately.
 
-    # ls /sys/module | grep -x -E 'cpufreq_limit|cpuhvfs|thermal_jatm|pidmap|clk_fmeter_mt6789'
+### The tool
 
-lists the ones that are loaded.
-
-### Modules in vendor_dlkm
-
-`tools/vendor_dlkm.py` replaces modules inside a copy of the stock image. It
-needs Python 3, a finished build in `out/` and the stock image as a plain
-file: a copy of the partition (`/dev/block/mapper/vendor_dlkm`) or
-`vendor_dlkm.img` unpacked from the `super.img` of the firmware.
+`tools/vendor_modules.py` works on copies of the two stock images: plain
+files as they are on the partitions (`vendor_boot`, and `vendor_dlkm` from
+`/dev/block/mapper/vendor_dlkm` or unpacked from the `super.img` of the
+firmware). It needs Python 3 and a finished build in `out/`; writing a
+`vendor_boot` image also needs `lz4` from the kernel toolchain.
 
     $ ./build_kernel.sh
-    $ tools/vendor_dlkm.py check vendor_dlkm.img
-    $ tools/vendor_dlkm.py swap vendor_dlkm.img mtk_gpufreq_mt6789 thermal_interface mtk_pbm ccci_md_all
+    $ tools/vendor_modules.py check vendor_boot.img vendor_dlkm.img
+    $ tools/vendor_modules.py swap vendor_dlkm.img --other vendor_boot.img \
+          mtk_gpufreq_mt6789 thermal_interface mtk_pbm ccci_md_all
 
-* `check` tests the stock modules against the kernel that was built: every
-  symbol they import has to be exported with the same CRC. `-v` lists the
-  details.
-* `swap` writes `vendor_dlkm_new.img` (`-o` names another file). The named
-  modules come from the build output; every other file, the owners, modes,
-  SELinux labels and the index files (`modules.load`, `modules.dep`, ...) are
-  taken from the stock image unchanged, and the new image has the size of the
-  stock one. `-n` runs the checks without writing. `--no-pad` writes the
-  filesystem without the padding up to the stock size, for flashing tools
-  that append a hash tree to the image themselves.
+* `check` tests all modules against the kernel that was built: every symbol a
+  module imports has to be exported, with the same CRC, by the kernel image or
+  by another module that is loaded. It also says whether each image still has
+  the content its AVB hash describes, that is whether it is the untouched
+  stock image. `-v` lists the details.
+* `swap` writes `vendor_dlkm_new.img` or `vendor_boot_new.img` (`-o` names
+  another file). The named modules come from the build output. Everything else
+  is taken from the stock image unchanged: the other files, owners, modes,
+  SELinux labels and index files (`modules.load`, `modules.dep`, ...), and
+  for `vendor_boot` the header, device tree and Samsung's trailer. The new
+  image has the size of the stock one. `-n` runs the checks without writing.
+  `--other` names the second image as it will be on the phone, so that the
+  modules of both images are checked together; it is required for
+  `vendor_boot`.
 * `list` shows the content of an image.
 
-`swap` only accepts a module that fits where the stock one was: same module
-name, version magic, dependencies and aliases, and the same CRC for every
-symbol it shares with the kernel and with the stock modules that stay. It
-refuses the others and says why; `--force` overrides that.
+`swap` refuses a module that does not fit where the stock one was: another
+module name, version magic, dependency list or alias list, or a symbol whose
+CRC differs between it and the kernel or a module that stays. For a module in
+the ramdisk it also checks recovery mode, where the kernel of the recovery
+image, normally the stock kernel, loads the module. `--force` overrides a
+refusal.
 
 These checks are about loading. They do not show that a driver built from
 this source (Samsung's A17 release) behaves correctly on the A07; only the
@@ -237,59 +250,58 @@ phone shows that.
 
 Results with firmware A075FXXU1AYG5:
 
-* The four modules of the command above are accepted.
-* Of the 168 modules that both the image and the build have, 155 can be
-  replaced one at a time. 13 are refused because the rebuilt module differs
-  from the stock one in its dependencies or symbols. The build does not
-  produce the other 29 modules of the image.
-* `check` finds one stock module that cannot load on this kernel:
-  `input_booster_lkm.ko` needs `ib_notifier_register` and
-  `ib_notifier_unregister`, which the kernel contains (`drivers/input/evdev.c`)
-  but does not export, because they are in none of the KMI symbol lists in
-  `kernel-5.10/android/`. The rebuilt `input_booster_lkm.ko` is not a
-  replacement: it needs `cpufreq_limit.ko`.
+* `check` passes: the 384 modules of a normal boot, 187 from the ramdisk and
+  197 from `vendor_dlkm`, fit the kernel. It reports `fpsgo.ko` as a module
+  the phone cannot load with any kernel, because `mtk_fpsgo.ko` is in neither
+  image.
+* The stock `input_booster_lkm.ko` needs `ib_notifier_register` and
+  `ib_notifier_unregister` from the kernel image. They are in
+  `kernel-5.10/android/abi_gki_aarch_galaxy_presubmit` for that reason; without
+  them the kernel does not export the two functions, the module cannot load
+  and the phone has no touch boost.
+* `vendor_dlkm`: the build produces 168 of the 197 modules; 155 of them can
+  be replaced one at a time, among them the four of the command above. 13 are
+  refused.
+* `vendor_boot`: the build produces 164 of the 212 modules; 144 can be
+  replaced one at a time, among them `pidmap.ko` and `clk-fmeter-mt6789.ko`.
+  20 are refused, among them `mediatek-drm.ko`: it expects another
+  `find_panel_ext` than the stock `mtk_panel_ext.ko` has and exports another
+  `disp_mtee_cb` than the stock `mtk_disp_sec.ko` expects.
+* Most of the modules the build does not produce are drivers of the A07 that
+  this source does not have: its panels, chargers, touch controllers,
+  fingerprint sensors and others.
 
-### Flashing vendor_dlkm
+### Flashing
 
 Nothing in this section has been tested on a phone.
 
-* The stock partition is protected by dm-verity: the stock image ends with a
-  hash tree and an AVB footer, and the boot chain knows the root hash. The
-  image `swap` writes is the filesystem alone. It can only be used when
-  dm-verity is not enforced for `vendor_dlkm`, that is when verification is
-  disabled in `vbmeta` or the `vendor_dlkm` entry of `vbmeta` has been
-  rewritten for the new image. Both need an unlocked bootloader. On a running
-  phone, `ls /dev/block/mapper` shows `vendor_dlkm-verity` when dm-verity is
-  active for the partition.
-* `vendor_dlkm` is a logical partition inside `super`, so Odin cannot flash it
-  on its own. With root it is written to `/dev/block/mapper/vendor_dlkm`;
-  AnyKernel3 does this for a file named `vendor_dlkm.img` in the root of the
-  zip (`flash_generic vendor_dlkm`).
-* Use the kernel image of the same build as the modules: `swap` checks the
-  rebuilt modules against that kernel, not against the one on the phone.
-* Keep the stock image and the stock firmware. A wrong boot image is repaired
-  by flashing the stock boot image; a phone that does not start because of
-  `vendor_dlkm` needs the stock image written back, or the stock `super`
-  flashed with Odin.
+* `vendor_dlkm` is protected by dm-verity: the first-stage `fstab` in the
+  ramdisk mounts it with `avb`, the stock image ends with a hash tree, and the
+  root hash is in the `vbmeta` chain. The image `swap` writes is the
+  filesystem alone. The phone can only use it when dm-verity is switched off
+  in `vbmeta` (`fastboot --disable-verity --disable-verification flash vbmeta
+  vbmeta.img` with the stock `vbmeta.img`), which needs an unlocked
+  bootloader. On a running phone, `ls /dev/block/mapper` shows
+  `vendor_dlkm-verity` while dm-verity is active for the partition.
+* With fastbootd:
 
-### Modules in the vendor_boot ramdisk
+      $ fastboot flash vendor_dlkm vendor_dlkm_new.img
 
-`tools/vendor_dlkm.py` does not handle `vendor_boot`. What the `vendor_dlkm`
-image shows about the ramdisk modules, for the day they are replaced:
-
-* The stock copies of some of them contain code that is not in this source.
-  The stock touch drivers (`chipone.ko`, `galaxycore.ko`, `hxchipset.ko`,
-  `touch_common.ko`) and `mt6358-accdet.ko`, which the sound card depends on,
-  import 15 symbols that no rebuilt module exports, such as
-  `earphone_notifier_register`, `tp_usb_notifier_register` and
-  `g_key_power_state`. Their dependency lists show that the stock
-  `extcon-mtk-usb.ko`, `mtk_charger_framework.ko`, `panel-bias.ko` and
-  `mtk-kpd.ko` export such symbols; `mtk_disp_notify.ko` and `sec_ext.ko` may
-  too. Do not replace these six with rebuilt ones.
-* The rebuilt `mediatek-drm.ko` exports `disp_mtee_cb` with another CRC than
-  the stock `mtk_disp_sec.ko` expects: replace both or neither.
-* The rebuilt `cfg80211.ko` does not fit the stock Wi-Fi driver
-  (`regulatory_hint`, `wiphy_apply_custom_regulatory`). Do not replace it.
+  together with the boot image that holds the kernel of the same build:
+  `swap` checks the rebuilt modules against that kernel, not against the one
+  on the phone.
+* Recovery mode and fastbootd do not use `boot` or `vendor_dlkm`. When the
+  phone does not start with a new `vendor_dlkm`, start fastbootd and flash
+  the stock `vendor_dlkm.img` back.
+* `vendor_boot` is different: recovery mode and fastbootd load their modules
+  from it. A `vendor_boot` image that does not work can leave the phone
+  without fastbootd, and then only Odin with the stock firmware helps. The
+  two modules of this tree that can go there, `pidmap.ko` and
+  `clk-fmeter-mt6789.ko`, carry small fixes in debug code; leaving
+  `vendor_boot` as it is costs little.
+* The AVB hash in a new `vendor_boot` image is the one of the stock image and
+  no longer matches. That is the state of any repacked boot image and needs
+  an unlocked bootloader.
 
 ## Configuration
 
@@ -344,7 +356,9 @@ Two more options are pinned because the modules do not build without them:
 
 ## Runtime tunables
 
-These exist only when the rebuilt modules are installed.
+These exist only when the rebuilt modules are installed. The `cpufreq_limit`
+and `/proc/eem` rows belong to `cpufreq_limit.ko` and `cpuhvfs.ko`, which the
+A07 firmware does not have.
 
 | Path | Meaning |
 |---|---|
