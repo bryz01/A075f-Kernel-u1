@@ -1,3 +1,12 @@
+# Samsung's original project defconfig for "a17": the stock Knox setup with
+# UH, RKP, KDP, DEFEX, FIVE and PROCA enabled. It is kept as a reference only.
+# HeliosKernel is built from a17_defconfig (see README.md and build_kernel.sh).
+#
+# KernelSU stays off in this file on purpose: its Kconfig entry defaults to "y",
+# which would combine root with the Samsung credential protections above.
+
+# CONFIG_KSU is not set
+
 CONFIG_BUILD_CONFIG_FILE="build.config.mtk.aarch64"
 CONFIG_ABI_MONITOR=y
 CONFIG_ARCH_MEDIATEK=y
