@@ -23,8 +23,8 @@ RAM model.
 Android init may override the VM sysctls after boot.
 
 `cpuhvfs.ko`, `cpufreq_limit.ko` and the JATM and FPSGO drivers are not part
-of the A07 firmware, so their rows do not apply to this phone as it is (see
-"Installing rebuilt modules").
+of the A07 firmware, so their rows do not apply to this phone as it is.
+"Installing rebuilt modules" shows how `cpuhvfs.ko` is added.
 
 ### Kernel image versus modules
 
@@ -205,8 +205,8 @@ Where the modules that this tree changes are:
 | `cpuhvfs.ko` | `cpufreq_v1/eem-dbg.c`, `cpufreq-dbg.c` | in neither image (`vendor_dlkm` has the lite variant, `cpudvfs.ko`) |
 
 The firmware does not have the last four drivers, so on this phone the
-changes to them do nothing unless the module is brought to the phone
-separately.
+changes to them do nothing unless the module is brought to the phone: loaded
+by hand with `insmod`, or put into `vendor_dlkm` with `swap --add` (below).
 
 ### The tool
 
@@ -219,7 +219,8 @@ firmware). It needs Python 3 and a finished build in `out/`; writing a
     $ ./build_kernel.sh
     $ tools/vendor_modules.py check vendor_boot.img vendor_dlkm.img
     $ tools/vendor_modules.py swap vendor_dlkm.img --other vendor_boot.img \
-          mtk_gpufreq_mt6789 thermal_interface mtk_pbm ccci_md_all
+          mtk_gpufreq_mt6789 thermal_interface mtk_pbm ccci_md_all \
+          --add cpuhvfs
 
 * `check` tests all modules against the kernel that was built: every symbol a
   module imports has to be exported, with the same CRC, by the kernel image or
@@ -235,14 +236,29 @@ firmware). It needs Python 3 and a finished build in `out/`; writing a
   `--other` names the second image as it will be on the phone, so that the
   modules of both images are checked together; it is required for
   `vendor_boot`.
+* `swap --add MODULE` also puts a module the phone does not have into
+  `vendor_dlkm`: the file, with the owner, mode and SELinux label of the
+  other modules, its line in `modules.dep`, its aliases, and its name at the
+  end of `modules.load`, so that the phone loads it at boot after the stock
+  modules. The option can be repeated. Leave it out and the image only has
+  the replaced modules.
 * `list` shows the content of an image.
 
 `swap` refuses a module that does not fit where the stock one was: another
 module name, version magic, dependency list or alias list, or a symbol whose
 CRC differs between it and the kernel or a module that stays. For a module in
 the ramdisk it also checks recovery mode, where the kernel of the recovery
-image, normally the stock kernel, loads the module. `--force` overrides a
-refusal.
+image, normally the stock kernel, loads the module. An added module is
+refused when the phone cannot resolve its symbols or dependencies, or when it
+exports a symbol that the kernel or another module exports already. `--force`
+overrides a refusal.
+
+`modules.load` is the list that MediaTek's `init.insmod.sh` hands to
+`modprobe -a` early in the boot. `modprobe` goes on with the next name when a
+module fails to load, so a module added at the end cannot keep a stock module
+from loading. This comes from the `modprobe` source of Android 12 and from the
+init scripts of other MT6789 phones; the `vendor` partition of the A07 was not
+available.
 
 These checks are about loading. They do not show that a driver built from
 this source (Samsung's A17 release) behaves correctly on the A07; only the
@@ -262,6 +278,10 @@ Results with firmware A075FXXU1AYG5:
 * `vendor_dlkm`: the build produces 168 of the 197 modules; 155 of them can
   be replaced one at a time, among them the four of the command above. 13 are
   refused.
+* `--add cpuhvfs` is accepted: the module uses `mcupm.ko` and
+  `mtk_tinysys_ipi.ko`, which `vendor_dlkm` has and loads, and the image keeps
+  the stock size. Its init only maps registers and creates `/proc/cpuhvfs` and
+  `/proc/eem`; it sends nothing to the MCUPM until one of those files is used.
 * `vendor_boot`: the build produces 164 of the 212 modules; 144 can be
   replaced one at a time, among them `pidmap.ko` and `clk-fmeter-mt6789.ko`.
   20 are refused, among them `mediatek-drm.ko`: it expects another
@@ -289,7 +309,8 @@ Nothing in this section has been tested on a phone.
 
   together with the boot image that holds the kernel of the same build:
   `swap` checks the rebuilt modules against that kernel, not against the one
-  on the phone.
+  on the phone. After the start, `/sys/module/<name>` exists for every module
+  that was loaded, an added one included.
 * Recovery mode and fastbootd do not use `boot` or `vendor_dlkm`. When the
   phone does not start with a new `vendor_dlkm`, start fastbootd and flash
   the stock `vendor_dlkm.img` back.
@@ -358,7 +379,7 @@ Two more options are pinned because the modules do not build without them:
 
 These exist only when the rebuilt modules are installed. The `cpufreq_limit`
 and `/proc/eem` rows belong to `cpufreq_limit.ko` and `cpuhvfs.ko`, which the
-A07 firmware does not have.
+A07 firmware does not have; `swap --add cpuhvfs` adds the second one.
 
 | Path | Meaning |
 |---|---|

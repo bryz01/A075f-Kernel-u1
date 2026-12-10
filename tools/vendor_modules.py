@@ -21,6 +21,8 @@ swap    writes a new image in which the named modules come from the build
         that do not fit where the stock ones were are refused: other name,
         dependencies or symbol CRCs. --other names the second image, so that
         the modules there are checked as well. -n only runs the checks.
+        --add MODULE puts a module the phone does not have into vendor_dlkm
+        and has it loaded at boot.
 
 The images must be plain files (not sparse, not lz4): vendor_dlkm as an
 uncompressed EROFS image, vendor_boot with an LZ4 compressed ramdisk, which is
@@ -244,6 +246,26 @@ class ErofsImage:
 
     def put(self, path, data):
         self.files[path].data = data
+
+    def add(self, path, data, like):
+        """A new file with the owner, mode and labels of the file `like`."""
+        model = self.files[like]
+        folder = self.tree
+        for part in os.path.dirname(path).strip('/').split('/'):
+            folder = folder.children[part]
+        node = Node(model.mode, model.uid, model.gid, dict(model.xattrs), data=data)
+        folder.children[os.path.basename(path)] = node
+        self.files[path] = node
+
+    def append(self, path, lines, like):
+        """Lines at the end of a text file, which is created if it is missing."""
+        text = self.get(path)
+        if text is None:
+            self.add(path, b'', like)
+            text = b''
+        if text and not text.endswith(b'\n'):
+            text += b'\n'
+        self.put(path, text + ''.join(line + '\n' for line in lines).encode('latin1'))
 
     def _xattr_entry(self, off):
         nlen, index, vlen = struct.unpack_from('<BBH', self.raw, off)
@@ -865,11 +887,13 @@ class ModSet:
                 self.mods[norm(path)] = [path, Module(image.get(path), path)]
         if not self.mods:
             raise Error('%s contains no kernel modules' % image.path)
-        moddir = os.path.dirname(next(iter(self.mods.values()))[0])
-        self.dep = {}
+        self.moddir = moddir = os.path.dirname(next(iter(self.mods.values()))[0])
+        self.dep = {}                   # name -> all modules it needs, as modules.dep lists them
+        self.spelled = {}               # name -> its path as modules.dep writes it
         for line in (image.get(moddir + '/modules.dep') or b'').decode('latin1').splitlines():
             name, _, deps = line.partition(':')
             self.dep[norm(name)] = [norm(d) for d in deps.split()]
+            self.spelled[norm(name)] = name.strip()
         # normal: loaded at boot. recovery: loaded when the phone starts in
         # recovery mode, which uses the vendor_boot ramdisk but not vendor_dlkm.
         self.normal = self._loaded(moddir + '/modules.load')
@@ -878,6 +902,18 @@ class ModSet:
             self.recovery = self._loaded(moddir + '/modules.load.recovery')
             if image.get(moddir + '/modules.load.recovery') is None:
                 self.recovery = set(self.normal)
+
+    def spell(self, name):
+        """The path of a module as modules.dep writes it."""
+        if name not in self.spelled:
+            sample = next(iter(self.spelled.values()), self.moddir + '/x')
+            self.spelled[name] = sample[:len(sample) - len(os.path.basename(sample))] + \
+                os.path.basename(self.mods[name][0])
+        return self.spelled[name]
+
+    def dep_line(self, name):
+        """The line of a module in modules.dep."""
+        return '%s:%s' % (self.spell(name), ''.join(' ' + self.spell(n) for n in self.dep[name]))
 
     def _loaded(self, path):
         """The modules a load list names, with their dependencies."""
@@ -888,6 +924,46 @@ class ModSet:
                 seen.add(name)
                 todo.extend(self.dep.get(name, []))
         return seen
+
+
+def dep_order(direct, dep):
+    """Everything a module with the dependencies `direct` needs, for its line
+    in modules.dep: each module before the modules it needs itself, as depmod
+    writes it. modprobe loads them from the end of the line."""
+    rest = []
+    for name in direct:
+        for needed in [name] + dep.get(name, []):
+            if needed not in rest:
+                rest.append(needed)
+    order = []
+    while rest:
+        top = next((n for n in rest if not any(n in dep.get(other, ()) for other in rest if other != n)),
+                   rest[0])
+        order.append(top)
+        rest.remove(top)
+    return order
+
+
+def complete_dependents(mset, names):
+    """Stock modules that need one of the added modules `names` could not be
+    loaded so far, and modules.dep does not list what they were missing.
+    Completes their dependencies and those of the modules that need them.
+    Returns the stock modules that were waiting and the modules whose line in
+    modules.dep changes."""
+    waiting = {n for n, (_path, mod) in mset.mods.items()
+               if n not in names and any(norm(d) in names for d in mod.depends)}
+    affected = waiting | {n for n in mset.mods if waiting & set(mset.dep.get(n, ()))}
+    changed, again = set(), True
+    while again:
+        again = False
+        for name in sorted(affected):
+            mod = mset.mods[name][1]
+            needs = dep_order([norm(d) for d in mod.depends if norm(d) in mset.mods], mset.dep)
+            if set(needs) != set(mset.dep.get(name, ())):
+                mset.dep[name] = needs
+                changed.add(name)
+                again = True
+    return waiting, changed
 
 
 class Build:
@@ -1138,6 +1214,72 @@ def misfit(old, new):
     return reasons
 
 
+def module_file(path):
+    with open(path, 'rb') as f:
+        return Module(f.read(), path)
+
+
+def file_of(name, mset):
+    return os.path.basename(mset.mods[name][0])
+
+
+class Addition:
+    """A module from the build output that the phone does not have, for a
+    vendor_dlkm image: the file, its line in modules.dep and its place at the
+    end of modules.load, which is what loads it at boot. `reasons` says why it
+    cannot be added."""
+
+    def __init__(self, name, src, build, target, boot, strip_tool):
+        self.name, self.file = name, os.path.basename(src)
+        self.data = stripped(src, strip_tool)
+        self.mod = mod = Module(self.data, src)
+        self.path = target.moddir + '/' + self.file
+        self.sibling, model = next((path, m) for path, m in target.mods.values()
+                                   if os.path.dirname(path) == target.moddir)
+        self.reasons, self.notes, inside = [], [], []
+        image = target.image
+        for index in ('modules.load', 'modules.dep'):
+            if image.get(target.moddir + '/' + index) is None:
+                self.reasons.append('the image has no %s: nothing would load the module' % index)
+        if norm(mod.one('name') or name) != name:
+            self.reasons.append('the file is %s, but the module calls itself %s' % (self.file, mod.one('name')))
+        if mod.magic != model.magic:
+            self.reasons.append('vermagic "%s" does not match the modules of the image "%s"'
+                                % (mod.magic, model.magic))
+        if mod.info.get('softdep'):
+            self.reasons.append('it has soft dependencies (modules.softdep would have to change)')
+        for dep in mod.depends:
+            if norm(dep) in target.mods:
+                inside.append(norm(dep))
+            elif not boot:
+                self.reasons.append('it needs %s.ko, which is not in this image: name the vendor_boot '
+                                    'image with --other, the ramdisk may load it' % dep)
+            elif norm(dep) not in boot.normal:
+                self.reasons.append('it needs %s.ko, which is not on the phone: add that as well' % dep
+                                    if norm(dep) not in boot.mods else
+                                    'it needs %s.ko, which only recovery mode loads' % dep)
+        # The kernel refuses a module that exports a symbol somebody else exports.
+        owners = {sym: 'the kernel' for sym in mod.exports if sym in build.kernel}
+        for mset in (boot, target):
+            for path, other in (mset.mods.values() if mset else ()):
+                for sym in other.exports:
+                    owners.setdefault(sym, os.path.basename(path))
+        for sym in sorted(mod.exports):
+            if sym in owners:
+                self.reasons.append('it exports %s, which %s exports already' % (sym, owners[sym]))
+        self.needs = dep_order(inside, target.dep)
+        for dep in self.needs:
+            if dep not in target.normal:
+                self.notes.append('this also loads %s, which the image did not load at boot so far'
+                                  % os.path.basename(target.mods[dep][0]))
+        if not self.reasons:
+            files = [os.path.basename(target.mods[n][0]) for n in self.needs]
+            self.notes.append('loaded at boot, at the end of modules.load' + (
+                '; uses %s of the image' % (' '.join(files) if len(files) <= 6 else '%d modules' % len(files))
+                if files else ''))
+        self.aliases = ['alias %s %s' % (alias, name) for alias in mod.info.get('alias', [])]
+
+
 # ------------------------------------------------------------------ commands
 
 def cmd_list(args):
@@ -1274,15 +1416,25 @@ def cmd_swap(args):
     boot, dlkm = (target, companion) if img.kind == 'vendor_boot' else (companion, target)
     build = Build(args.build_dir)
 
-    wanted = []
+    wanted, extra = [], []
     for arg in args.modules:
         name = norm(arg)
         if name not in target.mods:
             where = 'it is in %s' % args.other if companion and name in companion.mods else \
-                'modules that are in neither image are not on the phone'
+                'modules that are in neither image are not on the phone (--add puts one into vendor_dlkm)'
             raise Error('%s.ko is not in %s: %s' % (name, args.image, where))
         if name not in wanted:
             wanted.append(name)
+    for arg in args.add:
+        name = norm(arg)
+        if img.kind != 'vendor_dlkm':
+            raise Error('--add puts a module into a vendor_dlkm image; the ramdisk is not supported')
+        if name in target.mods or (companion and name in companion.mods):
+            raise Error('%s.ko is on the phone already: name it without --add to replace it' % name)
+        if name not in extra:
+            extra.append(name)
+    if not wanted and not extra:
+        raise Error('name a module to replace, or one to add with --add')
 
     # The state before the change. The stock modules that are about to be
     # replaced are evidence too: for what the stock kernel exports, and (with
@@ -1322,12 +1474,41 @@ def cmd_swap(args):
         new[name] = (path, data)
         target.mods[name][1] = mod
 
+    # Modules the phone does not have yet, each after the ones it needs.
+    added = []
+    sources = {}
+    for name in extra:
+        sources[name] = build.find(name)
+        if not sources[name]:
+            raise Error('%s.ko not found under %s' % (name, args.build_dir))
+    while extra:
+        name = next((n for n in extra if not any(
+            norm(d) in extra for d in module_file(sources[n]).depends)), extra[0])
+        extra.remove(name)
+        plan = Addition(name, sources[name], build, target, boot, args.strip)
+        print('%-28s %8s -> %8d bytes  %s' % (plan.file, 'new', len(plan.data),
+                                             'REFUSED' if plan.reasons else 'ok'))
+        for line in plan.reasons:
+            print('    ' + line)
+        for line in plan.notes:
+            print('    note: ' + line)
+        failed = failed or bool(plan.reasons)
+        target.mods[name] = [plan.path, plan.mod]
+        target.dep[name] = plan.needs
+        target.normal.add(name)
+        added.append(plan)
+    waiting, relisted = complete_dependents(target, {plan.name for plan in added})
+
     after = analyse(boot, dlkm, build, evidence).problems + analyse_recovery(boot, build, stock_kernel)
     fresh = [p for p in after if p not in before]
     if fresh:
-        print('with these modules replaced:')
+        print('with these changes:' if added else 'with these modules replaced:')
         print_problems(fresh)
         failed = True
+    if not failed:
+        for name in sorted(waiting):
+            print('note: the stock %s gets a module it was missing. It could not be loaded on this '
+                  'phone so far; now it can be, if something loads it.' % file_of(name, target))
     if failed and not args.force:
         print('nothing written. --force writes the image anyway.')
         return 1
@@ -1337,6 +1518,19 @@ def cmd_swap(args):
 
     for path, data in new.values():
         img.put(path, data)
+    folder = target.moddir + '/'
+    if relisted:
+        lines = img.get(folder + 'modules.dep').decode('latin1').split('\n')
+        for i, line in enumerate(lines):
+            if line and norm(line.partition(':')[0]) in relisted:
+                lines[i] = target.dep_line(norm(line.partition(':')[0]))
+        img.put(folder + 'modules.dep', '\n'.join(lines).encode('latin1'))
+    for plan in added:
+        img.add(plan.path, plan.data, like=plan.sibling)
+        img.append(folder + 'modules.dep', [target.dep_line(plan.name)], like=plan.sibling)
+        img.append(folder + 'modules.load', [plan.file], like=plan.sibling)
+        if plan.aliases:
+            img.append(folder + 'modules.alias', plan.aliases, like=plan.sibling)
     if img.kind == 'vendor_dlkm':
         out = build_image(img.tree, img.sb, img.raw[:SB_OFF])
         fs_size = len(out)
@@ -1391,7 +1585,10 @@ def main():
     p.set_defaults(func=cmd_check)
     p = sub.add_parser('swap', help='write a new image with rebuilt modules')
     p.add_argument('image', help='the image to change: vendor_dlkm or vendor_boot')
-    p.add_argument('modules', nargs='+', metavar='module', help='module names, with or without .ko')
+    p.add_argument('modules', nargs='*', metavar='module', help='modules to replace, with or without .ko')
+    p.add_argument('--add', action='append', default=[], metavar='MODULE',
+                   help='vendor_dlkm: also put this module, which the phone does not have, into the image '
+                        'and have it loaded at boot (can be given several times)')
     p.add_argument('--other', metavar='IMAGE', help='the second image, as it will be on the phone; '
                                                     'its modules are checked together with the new ones')
     p.add_argument('-o', '--output', help='image to write (default: vendor_dlkm_new.img or vendor_boot_new.img)')
@@ -1404,7 +1601,13 @@ def main():
                         'stock image')
     p.add_argument('--force', action='store_true', help='write the image even when a check fails')
     p.set_defaults(func=cmd_swap)
-    args = ap.parse_args()
+    args, rest = ap.parse_known_args()
+    if rest:
+        # argparse stops taking module names at the first option: the names
+        # that follow one arrive here
+        if args.cmd != 'swap' or any(r.startswith('-') for r in rest):
+            ap.error('unrecognized arguments: ' + ' '.join(rest))
+        args.modules += rest
     if not args.cmd:
         ap.print_help()
         return 2
