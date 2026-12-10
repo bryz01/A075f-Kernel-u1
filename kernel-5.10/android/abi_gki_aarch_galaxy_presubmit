@@ -11,3 +11,7 @@
   usb_set_configuration
   # required by drivers/scsi/ufs/vendor/ufs_mediatek_mod.ko
   scsi_device_resume
+  # required by the stock input_booster_lkm.ko of the Galaxy A07, which registers
+  # with the notifier in drivers/input/evdev.c (CONFIG_SEC_INPUT_BOOSTER_HANDLER off)
+  ib_notifier_register
+  ib_notifier_unregister
