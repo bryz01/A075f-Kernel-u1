@@ -184,6 +184,35 @@ typedef void (*qos_hook_t)(void *, struct freq_qos_request *, int);
 int register_trace_android_vh_cpufreq_fast_switch(switch_hook_t fn, void *data);
 int register_trace_android_vh_cpufreq_target(switch_hook_t fn, void *data);
 int register_trace_android_vh_freq_qos_update_request(qos_hook_t fn, void *data);
+typedef void (*qos_add_hook_t)(void *, struct freq_constraints *, struct freq_qos_request *,
+			       enum freq_qos_req_type, int, int);
+typedef void (*qos_remove_hook_t)(void *, struct freq_qos_request *);
+int register_trace_android_vh_freq_qos_add_request(qos_add_hook_t fn, void *data);
+int register_trace_android_vh_freq_qos_remove_request(qos_remove_hook_t fn, void *data);
+s32 freq_qos_read_value(struct freq_constraints *qos, enum freq_qos_req_type type);
+
+/* the task that runs the code, spinlocks, formatting */
+#define TASK_COMM_LEN 16
+struct task_struct {
+	char comm[TASK_COMM_LEN];
+	struct task_struct *group_leader;
+	int tgid;
+};
+extern struct task_struct *current;
+static inline int task_tgid_nr(struct task_struct *t) { return t->tgid; }
+typedef struct { int held; } spinlock_t;
+#define DEFINE_SPINLOCK(name) spinlock_t name
+#define spin_lock_irqsave(lock, flags) do { assert(!(lock)->held); (lock)->held = 1; (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { assert((lock)->held); (lock)->held = 0; (void)(flags); } while (0)
+#ifndef __printf
+#define __printf(a, b) __attribute__((format(printf, a, b)))
+#endif
+int vscnprintf(char *buf, size_t size, const char *fmt, va_list args);
+#ifndef strscpy
+#define strscpy(dst, src, size) ((void)snprintf(dst, size, "%s", src))
+#endif
+/* nothing to walk here */
+#define __builtin_return_address(level) ((void *)0)
 
 /* memory mapped registers */
 u32 readl(const void *addr);

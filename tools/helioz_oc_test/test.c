@@ -284,7 +284,22 @@ void regulator_put(struct regulator *r) { rail_refs--; }
 
 /* frequency limits */
 static qos_hook_t qos_hook;
+static qos_add_hook_t qos_add_hook;
+static qos_remove_hook_t qos_remove_hook;
 int register_trace_android_vh_freq_qos_update_request(qos_hook_t fn, void *data) { qos_hook = fn; return 0; }
+int register_trace_android_vh_freq_qos_add_request(qos_add_hook_t fn, void *data) { qos_add_hook = fn; return 0; }
+int register_trace_android_vh_freq_qos_remove_request(qos_remove_hook_t fn, void *data) { qos_remove_hook = fn; return 0; }
+
+static struct task_struct task_leader = { .comm = "some-daemon", .tgid = 812 };
+static struct task_struct task_thread = { .comm = "Binder:812_3", .group_leader = &task_leader, .tgid = 812 };
+struct task_struct *current = &task_thread;
+
+int vscnprintf(char *buf, size_t size, const char *fmt, va_list args)
+{
+	int n = vsnprintf(buf, size, fmt, args);
+
+	return n < 0 ? 0 : n >= (int)size ? (int)size - 1 : n;
+}
 int freq_qos_add_request(struct freq_constraints *qos, struct freq_qos_request *req,
 			 enum freq_qos_req_type type, s32 value)
 {
@@ -298,6 +313,8 @@ int freq_qos_add_request(struct freq_constraints *qos, struct freq_qos_request *
 	req->qos = qos;
 	req->type = type;
 	req->pnode.prio = value;
+	if (qos_add_hook)
+		qos_add_hook(NULL, qos, req, type, value, 1);
 	return 1;
 }
 int freq_qos_update_request(struct freq_qos_request *req, s32 value)
@@ -315,11 +332,25 @@ int freq_qos_remove_request(struct freq_qos_request *req)
 	unsigned int i;
 
 	assert(req->qos);
+	if (qos_remove_hook)
+		qos_remove_hook(NULL, req);
 	for (i = 0; i < ARRAY_SIZE(req->qos->req); i++)
 		if (req->qos->req[i] == req)
 			req->qos->req[i] = NULL;
 	req->qos = NULL;
 	return 1;
+}
+s32 freq_qos_read_value(struct freq_constraints *qos, enum freq_qos_req_type type)
+{
+	s32 v = type == FREQ_QOS_MAX ? INT_MAX : 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(qos->req); i++) {
+		if (!qos->req[i] || qos->req[i]->type != type)
+			continue;
+		v = type == FREQ_QOS_MAX ? min(v, qos->req[i]->pnode.prio) : max(v, qos->req[i]->pnode.prio);
+	}
+	return v;
 }
 static unsigned int qos_max(struct cpufreq_policy *p)
 {
@@ -659,6 +690,16 @@ static const char *status(void)
 	return status_buf;
 }
 
+static char log_buf[PAGE_SIZE + 1];
+static const char *logtext(void)
+{
+	int n = param_log.ops->get(log_buf, &param_log);
+
+	CHECK(n > 0 && n < PAGE_SIZE - 1);
+	log_buf[n] = 0;
+	return log_buf;
+}
+
 #define MHZ(k) (csram[k][0] & 0xfff)
 #define UV(k) (((csram[k][0] >> 12) & 0x1ffff) * 10)
 #define TOPBITS(k) (csram[k][0] >> 29)
@@ -765,13 +806,20 @@ static void test_runtime(void)
 	sysfs_max(1, 2200000);
 	CHECK_EQ(core_max_req[1].pnode.prio, 2300000);
 	CHECK_EQ(pol[1].max, 2300000);
+	CHECK(strstr(status(), "at most was asked for") == NULL);	/* that was no limit */
 	sysfs_max(1, 1800000);					/* a real limit stays */
 	CHECK_EQ(core_max_req[1].pnode.prio, 1800000);
 	CHECK_EQ(pol[1].max, 1800000);
 	go(1, 0);
 	CHECK_EQ(IDX(1), 3);
 	CHECK(strstr(status(), "note: a limit of 1800000 kHz keeps the top row out of use") != NULL);
+	/* and status names who asked for it */
+	CHECK(strstr(status(), "  1800000 kHz at most was asked for 0 s ago through scaling_max_freq, by some-daemon (pid 812)\n") != NULL);
+	CHECK(strstr(status(), "scaling_max_freq says 1800000 kHz, all requests together 1800000 kHz") != NULL);
+	CHECK(strstr(status(), "by a driver") == NULL);
 	sysfs_max(1, 2300000);
+	CHECK(strstr(status(), "at most was asked for") == NULL);
+	CHECK(strstr(status(), "scaling_max_freq says 2300000 kHz, all requests together 2300000 kHz") != NULL);
 
 	/* a limit from the Energy Model (PBM) at the stock top: the row stays out */
 	{
@@ -782,13 +830,33 @@ static void test_runtime(void)
 		CHECK_EQ(pol[1].max, 2200000);
 		go(1, 0);
 		CHECK_EQ(IDX(1), 1);
+		CHECK(strstr(status(), "  2200000 kHz at most was asked for 0 s ago by a driver, by some-daemon (pid 812) in ") != NULL);
+		CHECK(strstr(status(), "scaling_max_freq says 2300000 kHz, all requests together 2200000 kHz") != NULL);
+		CHECK(strstr(status(), "through scaling_max_freq") == NULL);
 		/* scaling_max_freq written meanwhile is still carried along */
 		sysfs_max(1, 2200000);
 		CHECK_EQ(core_max_req[1].pnode.prio, 2300000);
+		/* the driver lowers its limit, lifts it, lowers it and goes */
+		freq_qos_update_request(&pbm, 1500000);
+		CHECK(strstr(status(), "  1500000 kHz at most was asked for 0 s ago by a driver") != NULL);
+		freq_qos_update_request(&pbm, INT_MAX);
+		CHECK(strstr(status(), "at most was asked for") == NULL);
+		freq_qos_update_request(&pbm, 2100000);
+		CHECK(strstr(status(), "  2100000 kHz at most was asked for 0 s ago by a driver") != NULL);
 		freq_qos_remove_request(&pbm);
 		settle();
 		CHECK_EQ(pol[1].max, 2300000);
+		CHECK(strstr(status(), "at most was asked for") == NULL);
+		/* a minimum is nobody's limit */
+		freq_qos_add_request(&pol[1].constraints, &pbm, FREQ_QOS_MIN, 1000000);
+		CHECK(strstr(status(), "at most was asked for") == NULL);
+		freq_qos_remove_request(&pbm);
+		settle();
 	}
+
+	/* the newest messages are kept for reading */
+	CHECK(strstr(logtext(), " s ago: big: top row 2200000 kHz -> 2300000 kHz, voltage left to the firmware\n") != NULL);
+	CHECK(strstr(logtext(), "helioz_cpu_oc") == NULL);
 
 	/* a second step, up and down */
 	go(1, 0);
@@ -826,9 +894,13 @@ static void test_runtime(void)
 	go(1, 0);						/* stays below while parked */
 	CHECK_EQ(IDX(1), 1);
 	CHECK_EQ(csram[1][0], snap[1][0]);
+	/* the limit of this code is called by its name, and is nobody else's */
+	CHECK(strstr(status(), "note: this code holds the domain at 2100000 kHz itself, for a suspend") != NULL);
+	CHECK(strstr(status(), "at most was asked for") == NULL);
 	pm_nb->notifier_call(pm_nb, PM_POST_SUSPEND, NULL);
 	settle();
 	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK(strstr(status(), "holds the domain") == NULL);
 	CHECK_EQ(pol[1].max, 2400000);
 	CHECK_EQ(big->park, OC_RESUMED);
 	CHECK_EQ(csram[1][0], snap[1][0]);			/* not before it is used */
@@ -891,7 +963,7 @@ static void test_runtime(void)
 	CHECK(strstr(status(), "csram row 0: 2400 MHz, 1150000 uV") != NULL);
 	CHECK(strstr(status(), "now: row 0 asked for, cores measured at about 2400000 kHz, pll 2399999 kHz (0x001713b1 0x00100000), vproc12 1150000 uV") != NULL);
 	CHECK(strstr(status(), "little (cpu") != NULL && strstr(status(), "stock 2000000 kHz, up to 2800000 kHz accepted") != NULL);
-	CHECK(strstr(status(), "voltage: stock 1050000 uV, up to 1150000 uV accepted") != NULL);
+	CHECK(strstr(status(), "voltage: 1050000 uV at boot, up to 1150000 uV accepted") != NULL);
 	mcucfg[0xa2a4 / 4] = 10 << 17;				/* the divider halves the clock */
 	CHECK(strstr(status(), "pll 1199999 kHz (0x001713b1 0x00140000)") != NULL);
 
@@ -945,6 +1017,22 @@ static void test_runtime(void)
 	CHECK_EQ(row0_writes[0] + row0_writes[1], w);		/* inert again */
 	CHECK_EQ(qos_count(&pol[1]), 1);
 	CHECK_EQ(violations, 0);
+	/* the log keeps the newest lines and no more */
+	{
+		const char *t;
+		int i, lines = 0;
+
+		CHECK_EQ(set(&param_big_khz, "0"), 0);
+		for (i = 0; i < 40; i++)
+			CHECK_EQ(set(&param_big_khz, i & 1 ? "0" : "2300000"), 0);
+		t = logtext();
+		CHECK(strstr(t, "0 s ago: big: top row 2300000 kHz -> 2200000 kHz, voltage left to the firmware\n") != NULL);
+		CHECK(strstr(t, "rows, stock top row") == NULL);	/* long gone */
+		for (; *t; t++)
+			lines += *t == '\n';
+		CHECK_EQ(lines, OC_LOG_LINES);
+	}
+
 }
 
 static void test_boot(void)

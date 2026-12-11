@@ -447,6 +447,7 @@ Root shell, parameters in `/sys/module/helioz_cpu_oc/parameters/`:
 | `little_uv`, `big_uv` | Lowest voltage of the top row in µV. `0` = the firmware decides (default). See "Voltage". |
 | `check` | `Y` (default): measure the clock and act on it, as described above. `N`: keep a frequency whatever the cores do. |
 | `status` | Read only: what is set, what was measured, and what the hardware reports. |
+| `log` | Read only: the newest 16 messages of this code, with their age. The kernel log loses them quickly. |
 
     # cd /sys/module/helioz_cpu_oc/parameters
     # cat status
@@ -484,9 +485,13 @@ The lines of `status` that matter, for each cluster:
   vproc.. ... uV` is the moment of the reading: the row cpufreq asks for,
   the clock as measured on a core, the clock as the PLL registers have it,
   and the voltage of the regulator.
-* `top row under load: about ... kHz, N s ago` is the mean of the last four
-  measurements that were taken while the cluster worked on its top row.
-  This is the number to compare with the frequency that was set.
+* `top row under load: about ... kHz with ... kHz set, N s ago` is the mean
+  of the last four measurements that were taken while the cluster worked on
+  its top row. This is the number to compare with the frequency that was
+  set. `when ... kHz was set the cores reached about ... kHz` is the look
+  that was taken when the value was written. `note: nobody has seen the
+  cores run at ... kHz yet` means neither has happened: the row was not in
+  use since it was set.
 * `note: the clock cannot be measured yet` means that the timing loop is
   not calibrated. That is done on two stock rows when the first frequency
   is set, and the two results have to agree; they do not while the firmware
@@ -498,6 +503,14 @@ The lines of `status` that matter, for each cluster:
 * `note: a limit of ... kHz keeps the top row out of use` appears when a
   frequency limit is below the top row. `cpufreq: ... limits` shows the
   limits that are in force.
+* `highest frequency allowed: scaling_max_freq says ... kHz, all requests
+  together ... kHz` splits that limit: the first number is what programs
+  wrote to `scaling_max_freq`, the second is the lowest of all requests,
+  those of kernel drivers included.
+* `... kHz at most was asked for N s ago ...` names who asked for a limit
+  below the top row: the program that wrote `scaling_max_freq`, or for a
+  driver the function that made the request. The line goes when the limit
+  is lifted.
 * `not taken: ...` follows a request that failed with -121 or -11.
 * `firmware values replaced` counts how often the firmware had written its
   own values back and the kernel put the row in again before using it.
@@ -505,17 +518,37 @@ The lines of `status` that matter, for each cluster:
 
 ### If the phone is slower with an overclock
 
-This is what the first report from a phone showed: 2800 and 3000 MHz on the
-display of a monitor app, and a CPU benchmark below its stock result. The
-frequency such an app shows is the row cpufreq asked for. What the cores
-ran at was not recorded. The likely cause is that the firmware held the
-clusters back, which with an overclocked top row means the row before it.
-**This is a conclusion from the source code and one screenshot; nothing was
-measured on the phone.**
+There are three different reasons, and `status` tells them apart. Read it
+while the benchmark runs, in this order.
 
-The kernel no longer stays in that state (`check=Y`): the frequency is not
-taken, or the stock row comes back while the firmware does not deliver. The
-kernel log (`dmesg | grep helioz_cpu_oc`) tells which:
+**1. A frequency limit keeps the top row out.** Then the cluster is on its
+second row at best, and that row is slower than the stock top row.
+
+    cpufreq: 1900000 kHz, limits 1900000 - 1900000 kHz
+    note: a limit of 1900000 kHz keeps the top row out of use
+    highest frequency allowed: scaling_max_freq says 1900000 kHz, all requests together 1900000 kHz
+    1900000 kHz at most was asked for 12 s ago through scaling_max_freq, by some-daemon (pid 812)
+
+The last two lines say whose limit it is. If `scaling_max_freq says` is the
+low number, a program wrote it there, and the line below names the program.
+If only `all requests together` is low, a kernel driver asked for it, and
+the line below names the function (`... by a driver ... in`). The overclock
+has no part in a limit below the stock frequency: the stock table would be
+held at the same row.
+
+**2. The chip is too hot.** `/sys/kernel/thermal/cpu_info` ends with the
+hottest core of each cluster in m°C, `/sys/kernel/thermal/ttj` is the
+temperature the firmware keeps the chip below. A chip at that temperature
+is slowed down whatever the table says, and a higher voltage is the fastest
+way to get there: at the same frequency the power goes up with the square
+of the voltage. 187.5 mV more on a row of 812.5 mV is about 50 % more
+power. Compare `voltage: ... uV at boot` with the voltage of row 0 in
+`csram row 0`; `/proc/eem/eem_offset`, where it exists, shows an offset that
+was set.
+
+**3. The firmware does not run the row.** That is what the measuring is for
+(`check=Y`): the frequency is not taken, or the stock row comes back while
+the firmware does not deliver:
 
     big: 3000000 kHz asked for, the cores run at about 2075000 kHz; top row back to 2200000 kHz
     little: stock row for 30 s: the firmware runs big at about 2070000 kHz, its stock top row is 2200000 kHz
@@ -523,17 +556,30 @@ kernel log (`dmesg | grep helioz_cpu_oc`) tells which:
     big: stock row for 30 s: a limit of 2200000 kHz is in force, it lets the stock top row through and not 3000000 kHz
     little: top row at 2800000 kHz again
 
-This does not make the firmware deliver more. It makes sure that an
+These messages go to the kernel log, which this phone overwrites within
+minutes. The newest 16 of them stay in `log`:
+
+    # cat /sys/module/helioz_cpu_oc/parameters/log
+
+None of this makes the firmware deliver more. It makes sure that an
 overclock the firmware does not run costs nothing compared with stock, and
 it shows what the cores get. If a frequency is refused, go down in steps of
 100 MHz until one is taken and stays in under load.
 
-To find out why the firmware holds back, start the benchmark and read while
-it runs:
+What to send when something is unclear, taken while the benchmark runs:
 
-    # cat /sys/module/helioz_cpu_oc/parameters/status
+    # cd /sys/module/helioz_cpu_oc/parameters
+    # cat status log
     # cat /sys/kernel/thermal/cpu_info /sys/kernel/thermal/is_cpu_limit /sys/kernel/thermal/ttj
-    # dmesg | grep helioz_cpu_oc
+
+Two reports from a phone so far, both with 2800 / 3000 MHz set and a CPU
+benchmark below its stock result. The first was a screenshot. The second
+was `status` of the first version of this code: both clusters were held to
+their second row by a frequency limit (case 1; the firmware's own limit was
+not active), the cores were at 94 and 96 °C with a target of 95 °C, and row
+0 was 187.5 mV above its voltage at boot on both clusters (case 2). The
+overclocked rows were not in use at all at that moment. **Whether the
+firmware runs an overclocked row on this phone has still not been seen.**
 
 ### What changes besides the frequency, and what does not
 
@@ -566,7 +612,9 @@ firmware's table carries a voltage, and `little_uv` / `big_uv` raise the
 voltage field of the top row; the firmware's own value stays whenever it is
 higher. Accepted are values from the stock voltage of the row up to 100 mV
 above it (`CONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV`) and never more than 1.2 V.
-`status` prints the stock voltage and the range.
+`status` prints the voltage the row had at boot and the range. The firmware
+changes the voltages of its table at run time; `csram row 0` and `table
+kHz/uV` show them as they are now.
 
 **It is not known whether the A07 firmware uses this field or only reports
 its voltages there.** Compare the regulator voltage in `status`, with the

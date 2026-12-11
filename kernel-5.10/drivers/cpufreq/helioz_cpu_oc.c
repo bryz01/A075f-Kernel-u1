@@ -45,6 +45,7 @@
  *                           the voltage to the firmware
  *     check                 N: keep a frequency without measuring the clock
  *     status                what is set and what the hardware reports
+ *     log                   the newest messages of this code
  *
  * The four values are also accepted on the kernel command line with the
  * prefix "helioz_cpu_oc.", and Kconfig can give them a value for boot.
@@ -76,6 +77,7 @@
 #include <linux/sched.h>
 #include <linux/sched/stat.h>
 #include <linux/smp.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
@@ -105,6 +107,10 @@
 #define OC_HOLD_TRIES		150
 
 #define STOCK_DRIVER		"mtk-cpufreq-hw"
+
+/* The newest messages are kept for "log": the kernel log is soon overwritten. */
+#define OC_LOG_LINES		16
+#define OC_LOG_LEN		160
 
 /* Measuring the clock, see oc_look(). */
 #define OC_SPIN_NS		100000	/* length of one timed run of the loop */
@@ -157,6 +163,16 @@ enum {
 	OC_RESUMED,		/* the hook puts the row back on its next use */
 };
 
+/* A request for a maximum below the top row, see oc_who_note(). */
+struct oc_who {
+	struct freq_qos_request *req;	/* only compared, never followed */
+	int khz;
+	unsigned long when;
+	unsigned long caller[2];	/* where the request was made */
+	pid_t pid;
+	char comm[TASK_COMM_LEN];
+};
+
 struct oc_dom {
 	const char *name;
 	struct cpumask cpus;
@@ -193,8 +209,11 @@ struct oc_dom {
 	struct freq_qos_request cap;	/* keeps the domain off row 0 */
 	bool pm_cap;			/* @cap is held for a suspend */
 	struct cpufreq_policy *policy;	/* while @attached, under oc_lock */
+	struct freq_constraints *qos;	/* its limits; only compared */
 	struct freq_qos_request *user_max;	/* scaling_max_freq of the policy */
 	struct work_struct follow;
+	/* Who last asked for less than the top row: a driver, user space. */
+	struct oc_who who[2];
 
 	/* The clock as measured, see oc_look(). */
 	unsigned int spin_ppm;		/* cycles per pass of the loop, in millionths */
@@ -205,7 +224,9 @@ struct oc_dom {
 	unsigned int nseen;
 	unsigned long seen_at;
 	unsigned int top_khz;		/* their mean, 0 until there are enough */
+	unsigned int top_set_khz;	/* the row they were taken on */
 	unsigned long top_at;
+	unsigned int tried_khz;		/* what the cores reached when the row was set */
 
 	/* A top row that does not pay goes out for a while, see oc_watch(). */
 	bool paused;			/* the stock row is in, @want_khz waits */
@@ -262,6 +283,47 @@ module_param_named(check, oc_check, bool, 0644);
 
 static void oc_watch(struct work_struct *work);
 static DECLARE_DEFERRABLE_WORK(oc_watch_work, oc_watch);
+
+static DEFINE_SPINLOCK(oc_who_lock);	/* oc_dom.who */
+static DEFINE_SPINLOCK(oc_log_lock);
+static unsigned int oc_log_next;
+static struct {
+	unsigned long when;
+	char text[OC_LOG_LEN];
+} oc_log[OC_LOG_LINES];
+
+/* A message for the kernel log and for "log". */
+static __printf(2, 3) void oc_log_add(int level, const char *fmt, ...)
+{
+	char text[OC_LOG_LEN];
+	unsigned long flags;
+	unsigned int slot;
+	va_list args;
+	int len;
+
+	va_start(args, fmt);
+	len = vscnprintf(text, sizeof(text), fmt, args);
+	va_end(args);
+	if (len && text[len - 1] == '\n')
+		text[--len] = '\0';
+
+	if (level <= 3)
+		pr_err("%s\n", text);
+	else if (level == 4)
+		pr_warn("%s\n", text);
+	else
+		pr_info("%s\n", text);
+
+	spin_lock_irqsave(&oc_log_lock, flags);
+	slot = oc_log_next++ % OC_LOG_LINES;
+	oc_log[slot].when = jiffies;
+	memcpy(oc_log[slot].text, text, len + 1);
+	spin_unlock_irqrestore(&oc_log_lock, flags);
+}
+
+#define oc_err(fmt, ...)	oc_log_add(3, fmt, ##__VA_ARGS__)
+#define oc_warn(fmt, ...)	oc_log_add(4, fmt, ##__VA_ARGS__)
+#define oc_info(fmt, ...)	oc_log_add(6, fmt, ##__VA_ARGS__)
 
 static inline u32 lut_mhz(u32 raw)
 {
@@ -453,7 +515,7 @@ static int oc_discover(struct oc_dom *d, struct cpufreq_policy *policy)
 		d->row1_khz = table[1].frequency;
 		d->cur_khz = d->stock_khz;
 		d->known = true;
-		pr_info("%s (cpu %*pbl): %u rows, stock top row %u kHz, up to %u kHz accepted\n",
+		oc_info("%s (cpu %*pbl): %u rows, stock top row %u kHz, up to %u kHz accepted\n",
 			d->name, cpumask_pr_args(&d->cpus), row, d->stock_khz,
 			d->max_khz);
 	}
@@ -734,7 +796,7 @@ static void oc_time_loop(struct oc_dom *d, struct cpufreq_policy *policy)
 	if (!cost[0] || !cost[1] ||
 	    (u64)(max(cost[0], cost[1]) - min(cost[0], cost[1])) * 50 > max(cost[0], cost[1])) {
 		if (first)
-			pr_info("%s: the clock cannot be measured yet (loop timed at %u and %u), trying again under load\n",
+			oc_info("%s: the clock cannot be measured yet (loop timed at %u and %u), trying again under load\n",
 				d->name, cost[0], cost[1]);
 		return;
 	}
@@ -787,7 +849,7 @@ static int oc_set_row(struct oc_dom *d, struct cpufreq_policy *policy,
 	put_volt = volt || d->set_volt ? max(volt, oc_fw_volt(d)) : 0;
 	ret = oc_row0_put(d, put_mhz, put_volt);
 	if (ret) {
-		pr_err("%s: CSRAM did not take the new top row\n", d->name);
+		oc_err("%s: CSRAM did not take the new top row\n", d->name);
 		goto release;
 	}
 
@@ -797,6 +859,8 @@ static int oc_set_row(struct oc_dom *d, struct cpufreq_policy *policy,
 	WRITE_ONCE(d->cur_khz, khz);
 	d->cur_uv = uv;
 	d->since = jiffies;
+	if (khz != old_khz)
+		d->tried_khz = 0;
 	/* What was seen so far was seen with other rows. */
 	oc_changes++;
 	for_each_oc_dom(o)
@@ -817,10 +881,10 @@ static int oc_set_row(struct oc_dom *d, struct cpufreq_policy *policy,
 	}
 
 	if (uv)
-		pr_info("%s: top row %u kHz -> %u kHz, at least %u uV\n",
+		oc_info("%s: top row %u kHz -> %u kHz, at least %u uV\n",
 			d->name, old_khz, khz, uv);
 	else
-		pr_info("%s: top row %u kHz -> %u kHz, voltage left to the firmware\n",
+		oc_info("%s: top row %u kHz -> %u kHz, voltage left to the firmware\n",
 			d->name, old_khz, khz);
 
 release:
@@ -913,8 +977,10 @@ static int oc_apply(struct oc_dom *d, struct cpufreq_policy *policy,
 		if (!READ_ONCE(oc_check) || !oc_try_top(d, policy, &s))
 			return 0;
 		seen = again ? s.khz : s.khz_max;
-		if (seen >= (again ? oc_worth_khz(d) : khz / 100 * OC_ASKED_PCT))
+		if (seen >= (again ? oc_worth_khz(d) : khz / 100 * OC_ASKED_PCT)) {
+			d->tried_khz = seen;
 			return 0;
+		}
 		ret = -EREMOTEIO;
 	}
 
@@ -930,12 +996,12 @@ static int oc_apply(struct oc_dom *d, struct cpufreq_policy *policy,
 	} else if (limit) {
 		d->refused_khz = khz;
 		d->refused_seen = limit;
-		pr_info("%s: %u kHz asked for while a limit of %u kHz is in force; top row back to %u kHz\n",
+		oc_info("%s: %u kHz asked for while a limit of %u kHz is in force; top row back to %u kHz\n",
 			d->name, khz, limit, old_khz);
 	} else {
 		d->refused_khz = khz;
 		d->refused_seen = seen;
-		pr_info("%s: %u kHz asked for, the cores run at about %u kHz; top row back to %u kHz\n",
+		oc_info("%s: %u kHz asked for, the cores run at about %u kHz; top row back to %u kHz\n",
 			d->name, khz, seen, old_khz);
 	}
 
@@ -1045,6 +1111,7 @@ static int oc_judge(struct oc_dom *d)
 	for (i = 0; i < OC_LOOKS; i++)
 		sum += d->seen[i];
 	d->top_khz = sum / OC_LOOKS;
+	d->top_set_khz = d->cur_khz;
 	d->top_at = jiffies;
 
 	if (d->top_khz < d->stock_khz / 100 * OC_STARVED_PCT)
@@ -1110,10 +1177,10 @@ static void oc_turn(struct oc_dom *d, int what, struct oc_dom *held, unsigned in
 		d->retry = clamp_t(unsigned int, d->retry * 2, OC_RETRY_MIN, OC_RETRY_MAX);
 		d->retry_at = jiffies + d->retry * HZ;
 		if (held->top_khz < held->stock_khz / 100 * OC_STARVED_PCT)
-			pr_info("%s: stock row for %u s: the firmware runs %s at about %u kHz, its stock top row is %u kHz\n",
+			oc_info("%s: stock row for %u s: the firmware runs %s at about %u kHz, its stock top row is %u kHz\n",
 				d->name, d->retry, held->name, held->top_khz, held->stock_khz);
 		else
-			pr_info("%s: stock row for %u s: of %u kHz the cores get about %u kHz, the stock row gives %u kHz\n",
+			oc_info("%s: stock row for %u s: of %u kHz the cores get about %u kHz, the stock row gives %u kHz\n",
 				d->name, d->retry, d->want_khz, held->top_khz, d->stock_khz);
 		break;
 	case OC_YIELD:
@@ -1129,7 +1196,7 @@ static void oc_turn(struct oc_dom *d, int what, struct oc_dom *held, unsigned in
 		d->limit_khz = limit;
 		d->retry = clamp_t(unsigned int, d->retry * 2, OC_RETRY_MIN, OC_RETRY_MAX);
 		d->retry_at = jiffies + d->retry * HZ;
-		pr_info("%s: stock row for %u s: a limit of %u kHz is in force, it lets the stock top row through and not %u kHz\n",
+		oc_info("%s: stock row for %u s: a limit of %u kHz is in force, it lets the stock top row through and not %u kHz\n",
 			d->name, d->retry, limit, d->want_khz);
 		break;
 	case OC_RESUME:
@@ -1143,7 +1210,7 @@ static void oc_turn(struct oc_dom *d, int what, struct oc_dom *held, unsigned in
 		if (!ret) {
 			d->paused = false;
 			d->limit_khz = 0;
-			pr_info("%s: top row at %u kHz again\n", d->name, khz);
+			oc_info("%s: top row at %u kHz again\n", d->name, khz);
 			break;
 		}
 		d->retry = clamp_t(unsigned int, d->retry * 2, OC_RETRY_MIN, OC_RETRY_MAX);
@@ -1248,10 +1315,67 @@ static void oc_follow_work(struct work_struct *work)
 	cpufreq_cpu_put(policy);
 }
 
+/*
+ * A limit has no name: cpufreq only knows the lowest maximum that anybody
+ * asked for. So remember who asks for one below the top row, the newest
+ * request of user space (scaling_max_freq) and the newest of a driver, for
+ * "status". @req has let go when it asks for the top row or is removed.
+ */
+static void oc_who_note(struct freq_constraints *qos, struct freq_qos_request *req,
+			bool limit, int value, void *caller0, void *caller1)
+{
+	char comm[TASK_COMM_LEN];
+	struct oc_who *who;
+	unsigned long flags;
+	struct oc_dom *d;
+
+	strscpy(comm, current->group_leader->comm, sizeof(comm));
+
+	for_each_oc_dom(d) {
+		if (!qos || qos != READ_ONCE(d->qos) || req == &d->cap)
+			continue;
+
+		who = &d->who[req == READ_ONCE(d->user_max)];
+		spin_lock_irqsave(&oc_who_lock, flags);
+		if (limit && value < (int)max(READ_ONCE(d->cur_khz), d->stock_khz)) {
+			who->req = req;
+			who->khz = value;
+			who->when = jiffies;
+			who->caller[0] = (unsigned long)caller0;
+			who->caller[1] = (unsigned long)caller1;
+			who->pid = task_tgid_nr(current);
+			memcpy(who->comm, comm, sizeof(comm));
+		} else if (who->req == req) {
+			who->req = NULL;
+		}
+		spin_unlock_irqrestore(&oc_who_lock, flags);
+		return;
+	}
+}
+
+static void oc_qos_add_hook(void *unused, struct freq_constraints *qos,
+			    struct freq_qos_request *req, enum freq_qos_req_type type,
+			    int value, int ret)
+{
+	if (ret >= 0 && type == FREQ_QOS_MAX)
+		oc_who_note(qos, req, true, value, __builtin_return_address(1),
+			    __builtin_return_address(2));
+}
+
+static void oc_qos_remove_hook(void *unused, struct freq_qos_request *req)
+{
+	if (req->type == FREQ_QOS_MAX)
+		oc_who_note(req->qos, req, false, 0, NULL, NULL);
+}
+
 /* Called for every change of a frequency limit, before it takes effect. */
 static void oc_qos_hook(void *unused, struct freq_qos_request *req, int value)
 {
 	struct oc_dom *d;
+
+	if (req->type == FREQ_QOS_MAX)
+		oc_who_note(req->qos, req, true, value, __builtin_return_address(1),
+			    __builtin_return_address(2));
 
 	for_each_oc_dom(d) {
 		if (req == READ_ONCE(d->user_max) && value == d->stock_khz &&
@@ -1291,6 +1415,7 @@ static int oc_policy_notify(struct notifier_block *nb, unsigned long event, void
 			d->attached = false;
 			d->policy = NULL;
 			d->pm_cap = false;
+			WRITE_ONCE(d->qos, NULL);
 			WRITE_ONCE(d->user_max, NULL);
 			if (freq_qos_request_active(&d->cap))
 				freq_qos_remove_request(&d->cap);
@@ -1304,11 +1429,12 @@ static int oc_policy_notify(struct notifier_block *nb, unsigned long event, void
 
 		ret = oc_discover(d, policy);
 		if (ret) {
-			pr_warn("%s: frequency table not recognised (%d), leaving it alone\n",
+			oc_warn("%s: frequency table not recognised (%d), leaving it alone\n",
 				d->name, ret);
 		} else {
 			d->attached = true;
 			d->policy = policy;
+			WRITE_ONCE(d->qos, &policy->constraints);
 			WRITE_ONCE(d->user_max, policy->max_freq_req);
 		}
 
@@ -1319,7 +1445,7 @@ static int oc_policy_notify(struct notifier_block *nb, unsigned long event, void
 			if (!ret)
 				ret = oc_apply(d, policy, khz, uv, false, false);
 			if (ret) {
-				pr_err("%s: cannot start with %u kHz / %u uV (%d), staying at stock\n",
+				oc_err("%s: cannot start with %u kHz / %u uV (%d), staying at stock\n",
 				       d->name, d->want_khz, d->want_uv, ret);
 				d->want_khz = 0;
 				d->want_uv = 0;
@@ -1514,9 +1640,10 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 	struct cpufreq_policy *policy;
 	unsigned int row, khz;
 	struct oc_seen seen;
+	unsigned long left, flags;
+	struct oc_who who;
 	struct oc_dom *d;
-	unsigned long left;
-	int n = 0, uv;
+	int n = 0, uv, i;
 	u32 raw, con, cfg, at;
 
 	mutex_lock(&oc_lock);
@@ -1547,7 +1674,7 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 			       d->stock_khz, d->max_khz);
 		if (d->volt_ok)
 			n += scnprintf(buf + n, PAGE_SIZE - n,
-				       "  voltage: stock %u uV, up to %u uV accepted\n",
+				       "  voltage: %u uV at boot, up to %u uV accepted\n",
 				       d->stock_uv, oc_max_uv(d));
 		else
 			n += scnprintf(buf + n, PAGE_SIZE - n,
@@ -1597,8 +1724,16 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 		n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
 		if (d->top_khz)
 			n += scnprintf(buf + n, PAGE_SIZE - n,
-				       "  top row under load: about %u kHz, %lu s ago\n",
-				       d->top_khz, (jiffies - d->top_at) / HZ);
+				       "  top row under load: about %u kHz with %u kHz set, %lu s ago\n",
+				       d->top_khz, d->top_set_khz, (jiffies - d->top_at) / HZ);
+		if (d->tried_khz)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  when %u kHz was set the cores reached about %u kHz\n",
+				       d->cur_khz, d->tried_khz);
+		else if (d->set_mhz && d->top_set_khz != d->cur_khz)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  note: nobody has seen the cores run at %u kHz yet, the row has not been in use since it was set\n",
+				       d->cur_khz);
 		if (d->timing_tried && !d->spin_ppm)
 			n += scnprintf(buf + n, PAGE_SIZE - n,
 				       "  note: the clock cannot be measured yet, the firmware did not run two stock rows as its table says\n");
@@ -1621,9 +1756,34 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 				n += scnprintf(buf + n, PAGE_SIZE - n,
 					       "  note: a limit of %u kHz keeps the top row out of use\n",
 					       policy->max);
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  highest frequency allowed: scaling_max_freq says %d kHz, all requests together %d kHz\n",
+				       policy->max_freq_req->pnode.prio,
+				       freq_qos_read_value(&policy->constraints, FREQ_QOS_MAX));
+			if (freq_qos_request_active(&d->cap))
+				n += scnprintf(buf + n, PAGE_SIZE - n,
+					       "  note: this code holds the domain at %u kHz itself, for a suspend\n",
+					       d->row1_khz);
 			cpufreq_cpu_put(policy);
 		} else {
 			n += scnprintf(buf + n, PAGE_SIZE - n, "  cpufreq: all CPUs offline\n");
+		}
+
+		for (i = 0; i < ARRAY_SIZE(d->who); i++) {
+			spin_lock_irqsave(&oc_who_lock, flags);
+			who = d->who[i];
+			spin_unlock_irqrestore(&oc_who_lock, flags);
+			if (!who.req)
+				continue;
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  %d kHz at most was asked for %lu s ago %s, by %s (pid %d)",
+				       who.khz, (jiffies - who.when) / HZ,
+				       i ? "through scaling_max_freq" : "by a driver",
+				       who.comm, who.pid);
+			if (!i)
+				n += scnprintf(buf + n, PAGE_SIZE - n, " in %pS <- %pS",
+					       (void *)who.caller[0], (void *)who.caller[1]);
+			n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
 		}
 
 		n += scnprintf(buf + n, PAGE_SIZE - n,
@@ -1658,6 +1818,31 @@ static const struct kernel_param_ops oc_status_ops = {
 	.get = oc_status_get,
 };
 module_param_cb(status, &oc_status_ops, NULL, 0444);
+
+static int oc_log_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned int i, next, slot;
+	unsigned long flags;
+	int n = 0;
+
+	spin_lock_irqsave(&oc_log_lock, flags);
+	next = oc_log_next;
+	for (i = next > OC_LOG_LINES ? next - OC_LOG_LINES : 0; i != next; i++) {
+		slot = i % OC_LOG_LINES;
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%lu s ago: %s\n",
+			       (jiffies - oc_log[slot].when) / HZ, oc_log[slot].text);
+	}
+	spin_unlock_irqrestore(&oc_log_lock, flags);
+	if (!n)
+		n = scnprintf(buf, PAGE_SIZE, "nothing yet\n");
+
+	return n;
+}
+
+static const struct kernel_param_ops oc_log_ops = {
+	.get = oc_log_get,
+};
+module_param_cb(log, &oc_log_ops, NULL, 0444);
 
 static int oc_param_set(const char *val, struct oc_dom *d, bool is_uv)
 {
@@ -1755,7 +1940,7 @@ static int __init oc_init(void)
 
 	/* "little" is the domain of the first CPU, "big" that of the last. */
 	if (!oc_cpu_domain(cpumask_first(cpu_possible_mask), &little->np, &little->index)) {
-		pr_info("no cpufreq-hw performance domain, nothing to do\n");
+		oc_info("no cpufreq-hw performance domain, nothing to do\n");
 		oc_state = -ENODEV;
 		return 0;
 	}
@@ -1790,9 +1975,13 @@ static int __init oc_init(void)
 	if (!ret)
 		ret = register_trace_android_vh_freq_qos_update_request(oc_qos_hook, NULL);
 	if (!ret)
+		ret = register_trace_android_vh_freq_qos_add_request(oc_qos_add_hook, NULL);
+	if (!ret)
+		ret = register_trace_android_vh_freq_qos_remove_request(oc_qos_remove_hook, NULL);
+	if (!ret)
 		ret = cpufreq_register_notifier(&oc_policy_nb, CPUFREQ_POLICY_NOTIFIER);
 	if (ret) {
-		pr_err("cannot hook into cpufreq (%d), the top row stays as it is\n", ret);
+		oc_err("cannot hook into cpufreq (%d), the top row stays as it is\n", ret);
 		oc_state = ret;
 		return 0;
 	}
