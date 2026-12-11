@@ -135,6 +135,95 @@ config ARM_MEDIATEK_CPUFREQ_HW
 	  The driver implements the cpufreq interface for this HW engine.
 	  Say Y if you want to support CPUFreq HW.
 
+config HELIOZ_CPU_OC
+	bool "HelioZ: raise the top CPU operating point (MediaTek CPUFreq HW)"
+	depends on ARM64 && OF && SMP
+	depends on ARM_MEDIATEK_CPUFREQ_HW=m
+	depends on ANDROID_VENDOR_HOOKS && TRACEPOINTS
+	help
+	  On SoCs with the MediaTek CPUFreq HW engine the firmware publishes
+	  its table of CPU operating points in a shared memory and the
+	  kernel only picks a row. This option adds code to the kernel image
+	  that rewrites the fastest row of the two outer performance domains
+	  ("little": the domain of the first CPU, "big": that of the last):
+	  its frequency, and on request the lowest voltage the row may have.
+	  The cpufreq driver stays the module the device ships with.
+
+	  Nothing is changed until a value is asked for, through
+	  /sys/module/helioz_cpu_oc/parameters/, the kernel command line
+	  ("helioz_cpu_oc.big_khz=...") or the boot values below.
+
+	  A frequency above the stock one is outside what the SoC was
+	  qualified for: the system may hang or reset, it runs hotter, and
+	  a raised voltage wears the SoC out faster. Written for the MT6789.
+
+	  If in doubt, say N.
+
+if HELIOZ_CPU_OC
+
+config HELIOZ_CPU_OC_LITTLE_MAX_KHZ
+	int "Highest frequency accepted for the little domain (kHz)"
+	range 0 3500000
+	default 2800000
+	help
+	  Requests above this value are refused. With a value below the
+	  stock frequency of the device no request is accepted.
+
+config HELIOZ_CPU_OC_BIG_MAX_KHZ
+	int "Highest frequency accepted for the big domain (kHz)"
+	range 0 3500000
+	default 3200000
+	help
+	  Requests above this value are refused. With a value below the
+	  stock frequency of the device no request is accepted.
+
+config HELIOZ_CPU_OC_LITTLE_BOOT_KHZ
+	int "Frequency of the little domain's top row from boot (kHz)"
+	range 0 3500000
+	default 0
+	help
+	  0 starts with the stock frequency; a frequency is then set at
+	  run time, where a value that does not work costs one restart.
+
+	  Any other value is put in when the cpufreq driver is loaded, in
+	  the first seconds of every boot. If the device cannot run at it,
+	  it does not get through boot any more until a kernel with
+	  another value is flashed. Use a value only after it has proved
+	  itself at run time.
+
+config HELIOZ_CPU_OC_BIG_BOOT_KHZ
+	int "Frequency of the big domain's top row from boot (kHz)"
+	range 0 3500000
+	default 0
+	help
+	  As HELIOZ_CPU_OC_LITTLE_BOOT_KHZ, for the big domain.
+
+config HELIOZ_CPU_OC_MAX_BOOST_UV
+	int "Highest voltage accepted, above the stock voltage (uV)"
+	range 0 300000
+	default 100000
+	help
+	  The voltage of the top row can be raised by at most this much
+	  over the voltage the firmware publishes for it, and never beyond
+	  1.2 V. With 0 the voltage parameters refuse every value.
+
+config HELIOZ_CPU_OC_LITTLE_BOOT_UV
+	int "Lowest voltage of the little domain's top row from boot (uV)"
+	range 0 1200000
+	default 0
+	help
+	  0 leaves the voltage to the firmware. What is said about
+	  HELIOZ_CPU_OC_LITTLE_BOOT_KHZ holds here as well.
+
+config HELIOZ_CPU_OC_BIG_BOOT_UV
+	int "Lowest voltage of the big domain's top row from boot (uV)"
+	range 0 1200000
+	default 0
+	help
+	  As HELIOZ_CPU_OC_LITTLE_BOOT_UV, for the big domain.
+
+endif # HELIOZ_CPU_OC
+
 config ARM_OMAP2PLUS_CPUFREQ
 	bool "TI OMAP2+"
 	depends on ARCH_OMAP2PLUS

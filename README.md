@@ -16,6 +16,7 @@ RAM model.
 | Compiler | `-mtune=cortex-a76` | image and modules |
 | Input | The two functions the stock input booster needs are exported, so the stock touch boost loads as it does with the stock kernel | kernel image |
 | GPU | Stock-signed 1100 MHz OPP enabled, undervolt parameter (default 0 = stock voltage), AVS kept | `mtk_gpufreq_mt6789.ko` |
+| CPU | Overclock: the fastest operating point of both clusters can be raised at run time, up to 2.8 GHz (A55) / 3.2 GHz (A76); stock after boot, see "CPU overclock" | kernel image |
 | CPU | Per-bank EEM voltage offset under `/proc/eem` (default 0 = stock voltage) | `cpuhvfs.ko` |
 | Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
 | Fixes | Leak and error-path fixes in PBM, JATM, FPSGO, EEM/cpufreq debug and a few other drivers | their modules |
@@ -374,6 +375,175 @@ Two more options are pinned because the modules do not build without them:
 * `CONFIG_MTK_APUSYS_DEBUG=y`. MediaTek's `apusys.ko` does not compile with it
   switched off, and it costs nothing at run time because the MT6789 has no APU
   device.
+
+## CPU overclock
+
+The kernel image contains code (`CONFIG_HELIOZ_CPU_OC`,
+`kernel-5.10/drivers/cpufreq/helioz_cpu_oc.c`) that can raise the fastest
+operating point of both CPU clusters. It is meant to work with the stock
+modules: nothing has to be installed besides the kernel image.
+
+| Cluster | Stock | Accepted up to | After boot |
+|---|---|---|---|
+| `little`: Cortex-A55, cpu0-5 | 2.0 GHz | 2.8 GHz | stock |
+| `big`: Cortex-A76, cpu6-7 | 2.2 GHz | 3.2 GHz | stock |
+
+**This code was compiled but never run on a phone.** The limits in the
+table are what the code accepts, not frequencies the SoC is known to reach:
+they are 40 % and 45 % above stock, and published overclocks of the MT6789
+are in the range of 2.4 to 2.5 GHz. That is why the kernel starts at stock
+and the frequency is set at run time: a value that does not work then costs
+one restart instead of a phone that no longer boots.
+
+### How it works
+
+On this SoC the kernel does not set the CPU clock. The MCUPM firmware owns
+the PLLs and the voltage rails and publishes its table of operating points
+in a shared memory; the cpufreq driver (`mediatek-cpufreq-hw.ko`, stock)
+copies the frequencies once and from then on only tells the firmware which
+row it wants. The overclock rewrites the first row, the fastest one, in the
+shared memory, and the same row in the driver's table so that cpufreq and
+apps show the new frequency. The row is only written while the cluster is
+on another row. Only this one row can change; the others stay stock.
+
+Whether the firmware of the A07 takes the new row is the first thing to
+find out. `status` shows it.
+
+### Using it
+
+Root shell, parameters in `/sys/module/helioz_cpu_oc/parameters/`:
+
+| Parameter | Meaning |
+|---|---|
+| `little_khz`, `big_khz` | Frequency of the top row in kHz. `0` = stock. Rounded down to a MHz. |
+| `little_uv`, `big_uv` | Lowest voltage of the top row in µV. `0` = the firmware decides (default). See "Voltage". |
+| `status` | Read only: what is set, and what the hardware reports. |
+
+    # cd /sys/module/helioz_cpu_oc/parameters
+    # cat status
+    # echo 2300000 > big_khz
+    # echo 2100000 > little_khz
+    # cat status
+
+The first `cat status` has to show both clusters with their stock
+frequency. `frequency table not recognised` means that the table of this
+firmware is not what the code expects, and that it will not touch it; the
+kernel log (`dmesg | grep helioz_cpu_oc`) has the same information.
+
+Go up in steps of 100 MHz and put load on the phone for a few minutes after
+each step. A frequency that is too high shows as a freeze, a sudden restart
+or apps that crash; after the restart the phone is at stock again.
+
+A write that is refused changes nothing. The error is `ERANGE` for a value
+above the accepted maximum or below stock, and `EBUSY` if the cluster could
+not be moved off its top row in time (try again). `status` keeps the number
+in `last request` (0 = done, -34 = `ERANGE`, -16 = `EBUSY`).
+
+The lines of `status` that matter, for each cluster:
+
+* `top row set to` is what was asked for.
+* `csram row 0` is what the shared table holds.
+* `now: row N asked for, cpu clock ... kHz, vproc.. ... uV` is what the
+  hardware does at that moment: the clock is worked out from the PLL
+  registers, the voltage is read from the regulator. To read it while the
+  cluster is on its top row, hold it there for the moment:
+
+      # cd /sys/devices/system/cpu/cpufreq/policy6
+      # cat cpuinfo_max_freq > scaling_min_freq
+      # cat /sys/module/helioz_cpu_oc/parameters/status
+      # cat cpuinfo_min_freq > scaling_min_freq
+
+  (`policy6` is the big cluster, `policy0` the little one.) If the clock
+  shows the new frequency, the firmware follows the row. If it stays at the
+  stock frequency although row 0 is asked for, the firmware does not use
+  the row, and the new number is display only.
+* `note: a limit of ... kHz keeps the top row out of use` appears when a
+  frequency limit is below the new top frequency. `scaling_max_freq` and
+  the next section explain most cases.
+* `firmware values replaced` counts how often the firmware had written its
+  own values back and the kernel put the row in again before using it.
+* `table kHz/uV` is the whole table of the firmware, with its voltages.
+
+### What changes besides the frequency, and what does not
+
+* The scheduler and the MediaTek governor choose a row by capacity, from a
+  table the firmware publishes separately. They use the top row as often as
+  before; it is only faster. The capacity numbers do not grow.
+* A program that writes the stock top frequency into `scaling_max_freq`
+  means "no limit". Such a value is moved up to the new top frequency, also
+  when it is written again later. Every other limit is respected as it is.
+* With the battery at 15 % or less, MediaTek's power budget manager (PBM)
+  limits the CPU frequency. Its highest limit is the stock top frequency,
+  which is now below the top row, so the top row is not used then. This is
+  left as it is on purpose: the budget is worked out with the power of the
+  stock row.
+* Heat limits are applied inside the firmware. How they treat a changed top
+  row is not known; a limit that keeps the row out shows in `status` as a
+  clock below the new frequency while row 0 is asked for. A faster row is
+  hotter in any case.
+* For a suspend the stock row is put back and the cluster stays below it;
+  after wake-up the row is written again before its first use.
+* After a change at run time, `stats/time_in_state` and Android's per-app
+  CPU time keep the stock frequency in their tables and count the time on
+  the top row under the row before it. With boot values (below) they are
+  right.
+
+### Voltage
+
+A higher frequency needs a higher voltage at some point. Each row of the
+firmware's table carries a voltage, and `little_uv` / `big_uv` raise the
+voltage field of the top row; the firmware's own value stays whenever it is
+higher. Accepted are values from the stock voltage of the row up to 100 mV
+above it (`CONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV`) and never more than 1.2 V.
+`status` prints the stock voltage and the range.
+
+**It is not known whether the A07 firmware uses this field or only reports
+its voltages there.** Compare the regulator voltage in `status`, with the
+cluster on its top row, before and after a change. If `firmware values
+replaced: ... voltage` keeps counting, the firmware overwrites the field
+and the setting cannot be relied on. More voltage means more heat and wears
+the SoC out faster; the limits catch a typing error, they say nothing about
+what the chip tolerates.
+
+`eem_offset` (see "Runtime tunables") is a second way to more voltage. It
+needs `cpuhvfs.ko` and is just as unverified on this phone.
+
+### Values from boot
+
+Once values have proved themselves at run time they can be built in, with
+these lines of `a17_defconfig`:
+
+    CONFIG_HELIOZ_CPU_OC_LITTLE_BOOT_KHZ=0
+    CONFIG_HELIOZ_CPU_OC_BIG_BOOT_KHZ=0
+    CONFIG_HELIOZ_CPU_OC_LITTLE_BOOT_UV=0
+    CONFIG_HELIOZ_CPU_OC_BIG_BOOT_UV=0
+
+They are applied when the cpufreq driver is loaded, in the first seconds of
+every boot, before anything reads the frequency table. **If the phone
+cannot run at a built-in value, it does not get through boot any more**;
+the way out is to flash the previous boot image from download mode.
+
+The same values are accepted on the kernel command line, for instance
+`helioz_cpu_oc.big_khz=2400000`.
+`CONFIG_HELIOZ_CPU_OC_LITTLE_MAX_KHZ` and `CONFIG_HELIOZ_CPU_OC_BIG_MAX_KHZ`
+set what is accepted at all.
+
+### Going back
+
+`echo 0` into a parameter restores the stock value of that row at once. A
+restart always begins at stock unless boot values are built in. With
+`# CONFIG_HELIOZ_CPU_OC is not set` the code is not built.
+
+### Testing a change to the code
+
+    $ tools/helioz_oc_test/run.sh
+
+compiles `helioz_cpu_oc.c` for the PC (needs gcc) and runs it against a
+simulated firmware table, cpufreq core and governor. It checks the logic:
+which bits of the table change and when, that the top row is never written
+while a cluster is on it, what cpufreq is told, and that nothing is touched
+while no value is set. It says nothing about what the real firmware does
+with a changed row.
 
 ## Runtime tunables
 
