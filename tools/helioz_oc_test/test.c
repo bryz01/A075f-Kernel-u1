@@ -1857,6 +1857,150 @@ static void test_bootlimit(void)
 	CHECK_EQ(violations, 0);
 }
 
+/* The highest values the configuration accepts, through a whole cycle. */
+static void test_ceiling(void)
+{
+	const struct kernel_param *khz_param[NDOM] = { &param_little_khz, &param_big_khz };
+	const struct kernel_param *uv_param[NDOM] = { &param_little_uv, &param_big_uv };
+	const unsigned int cfg_khz[NDOM] = { CONFIG_HELIOZ_CPU_OC_LITTLE_MAX_KHZ,
+					     CONFIG_HELIOZ_CPU_OC_BIG_MAX_KHZ };
+	struct oc_dom *lit = &oc_doms[0], *big = &oc_doms[1], *d;
+	unsigned int top[NDOM], uv;
+	u32 snap[NDOM][0x120 / 4];
+	char val[32], want[160];
+	int k;
+
+	firmware_boot();
+	lit->want_khz = lit->want_uv = big->want_khz = big->want_uv = 0;
+	CHECK_EQ(oc_init(), 0);
+	IDX(0) = IDX(1) = 3;
+	driver_probe(0);
+	driver_probe(1);
+	settle();
+	memcpy(snap, csram, sizeof(csram));
+	go(0, 4);
+	go(1, 4);
+
+	for (k = 0; k < NDOM; k++) {
+		d = &oc_doms[k];
+		CHECK(d->stock_khz && d->stock_uv);
+		/* the limits below are placed between stock and the highest value */
+		if (d->max_khz >= d->stock_khz / 100 * 105 && oc_max_uv(d) >= d->stock_uv + 10)
+			continue;
+		printf("  not run: for %s this configuration accepts up to %u kHz and %u uV, stock is %u kHz and %u uV\n",
+		       d->name, d->max_khz, oc_max_uv(d), d->stock_khz, d->stock_uv);
+		return;
+	}
+
+	for (k = 0; k < NDOM; k++) {
+		d = &oc_doms[k];
+		top[k] = d->max_khz;
+		CHECK_EQ(top[k], min(cfg_khz[k], 3500000U));
+		CHECK(top[k] > d->stock_khz && top[k] % 1000 == 0);
+		uv = oc_max_uv(d);
+		CHECK(uv > d->stock_uv && uv <= 1200000 && uv % 10 == 0);
+		CHECK_EQ(uv, min(d->stock_uv + CONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV, 1200000U));
+
+		/*
+		 * The voltage alone, with the stock frequency: how the README
+		 * finds out whether the firmware uses the voltage of a row.
+		 */
+		snprintf(val, sizeof(val), "%u", uv);
+		CHECK_EQ(set(uv_param[k], val), 0);
+		CHECK_EQ(MHZ(k), fw_stock_mhz[k]);
+		CHECK_EQ(UV(k), uv);
+		CHECK_EQ(tbl[k][0].frequency, fw_stock_mhz[k] * 1000);
+		CHECK_EQ(pol[k].max, fw_stock_mhz[k] * 1000);
+		snprintf(want, sizeof(want), "  top row set to: %u kHz, at least %u uV\n",
+			 fw_stock_mhz[k] * 1000, uv);
+		CHECK(strstr(status(), want) != NULL);
+		CHECK_EQ(set(uv_param[k], "0"), 0);
+		CHECK(!memcmp(snap[k], csram[k], 0x80));
+
+		/* one MHz more is refused; the value itself is taken, and measured */
+		snprintf(val, sizeof(val), "%u", top[k] + 1000);
+		CHECK_EQ(set(khz_param[k], val), -ERANGE);
+		CHECK_EQ(MHZ(k), fw_stock_mhz[k]);
+		snprintf(val, sizeof(val), "%u", top[k]);
+		CHECK_EQ(set(khz_param[k], val), 0);
+		CHECK_EQ(MHZ(k), top[k] / 1000);
+		CHECK_EQ(tbl[k][0].frequency, top[k]);
+		CHECK_EQ(pol[k].cpuinfo.max_freq, top[k]);
+		CHECK_EQ(pol[k].max, top[k]);
+		CHECK_EQ(d->spin_ppm, loop_ppm[k]);
+		CHECK(d->tried_khz > top[k] / 1000 * 998 && d->tried_khz <= top[k]);
+		snprintf(want, sizeof(want), "  when %u kHz was set the cores reached about %u kHz\n",
+			 top[k], d->tried_khz);
+		CHECK(strstr(status(), want) != NULL);
+
+		/* the voltage: as far as the limit and not a step further */
+		snprintf(val, sizeof(val), "%u", uv + 10);
+		CHECK_EQ(set(uv_param[k], val), -ERANGE);
+		CHECK_EQ(UV(k), d->stock_uv);
+		snprintf(val, sizeof(val), "%u", uv);
+		CHECK_EQ(set(uv_param[k], val), 0);
+		CHECK_EQ(UV(k), uv);
+		CHECK_EQ(MHZ(k), top[k] / 1000);
+		snprintf(want, sizeof(want), "  top row set to: %u kHz, at least %u uV\n", top[k], uv);
+		CHECK(strstr(status(), want) != NULL);
+	}
+	CHECK_EQ(violations, 0);
+
+	/* under load both are seen to run at it */
+	busy_cpus = 0xff;
+	go(0, 0);
+	go(1, 0);
+	pass_ms(6000);
+	for (k = 0; k < NDOM; k++) {
+		d = &oc_doms[k];
+		CHECK_EQ(IDX(k), 0);
+		CHECK(d->top_khz > top[k] / 1000 * 998 && d->top_khz < top[k] / 1000 * 1002);
+		CHECK(!d->paused);
+		snprintf(want, sizeof(want), " kHz with %u kHz set, ", top[k]);
+		CHECK(strstr(status(), want) != NULL);
+	}
+
+	/*
+	 * The firmware gives the big cores a little more than their stock
+	 * frequency: that row goes, the other one stays, and it comes back when
+	 * the firmware delivers again.
+	 */
+	fw_limit[1] = 2230000;
+	pass_ms(8000);
+	CHECK(big->paused);
+	CHECK(!lit->paused);
+	CHECK_EQ(MHZ(1), 2200);
+	CHECK_EQ(MHZ(0), top[0] / 1000);
+	CHECK_EQ(pol[1].cpuinfo.max_freq, 2200000);
+	snprintf(want, sizeof(want),
+		 "big: stock row for 30 s: of %u kHz the cores get about 22", top[1]);
+	CHECK(strstr(logtext(), want) != NULL);
+	fw_limit[1] = UINT_MAX;
+	pass_ms(40000);
+	CHECK(!big->paused);
+	CHECK_EQ(MHZ(1), top[1] / 1000);
+	CHECK_EQ(pol[1].cpuinfo.max_freq, top[1]);
+	snprintf(want, sizeof(want), "big: top row at %u kHz again\n", top[1]);
+	CHECK(strstr(logtext(), want) != NULL);
+	pass_ms(6000);
+	CHECK(big->top_khz > top[1] / 1000 * 998 && big->top_khz < top[1] / 1000 * 1002);
+	CHECK_EQ(violations, 0);
+
+	/* and back to stock */
+	busy_cpus = 0;
+	go(0, 4);
+	go(1, 4);
+	for (k = 0; k < NDOM; k++) {
+		CHECK_EQ(set(uv_param[k], "0"), 0);
+		CHECK_EQ(set(khz_param[k], "0"), 0);
+		CHECK(!memcmp(snap[k], csram[k], 0x80));
+		CHECK_EQ(pol[k].cpuinfo.max_freq, fw_stock_mhz[k] * 1000);
+		CHECK_EQ(pol[k].max, fw_stock_mhz[k] * 1000);
+		CHECK_EQ(qos_count(&pol[k]), 1);
+	}
+	CHECK_EQ(violations, 0);
+}
+
 static void test_nodomain(void)
 {
 	dt_no_domain = 1;
@@ -1932,6 +2076,8 @@ int main(int argc, char **argv)
 		test_limit();
 	else if (!strcmp(t, "bootlimit"))
 		test_bootlimit();
+	else if (!strcmp(t, "ceiling"))
+		test_ceiling();
 	else if (!strcmp(t, "nodomain"))
 		test_nodomain();
 	else if (!strcmp(t, "wrongdriver"))

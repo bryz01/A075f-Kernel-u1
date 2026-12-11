@@ -206,7 +206,7 @@ config HELIOZ_CPU_OC_BIG_BOOT_KHZ
 
 config HELIOZ_CPU_OC_MAX_BOOST_UV
 	int "Highest voltage accepted, above the stock voltage (uV)"
-	range 0 300000
+	range 0 500000
 	default 100000
 	help
 	  The voltage of the top row can be raised by at most this much
