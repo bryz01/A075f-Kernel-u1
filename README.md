@@ -16,8 +16,8 @@ RAM model.
 | Compiler | `-mtune=cortex-a76` | image and modules |
 | Input | The two functions the stock input booster needs are exported, so the stock touch boost loads as it does with the stock kernel | kernel image |
 | GPU | Stock-signed 1100 MHz OPP enabled, undervolt parameter (default 0 = stock voltage), AVS kept | `mtk_gpufreq_mt6789.ko` |
-| CPU | Overclock: the fastest operating point of both clusters can be raised at run time, up to 2.8 GHz (A55) / 3.2 GHz (A76); stock after boot, see "CPU overclock" | kernel image |
-| CPU | Per-bank EEM voltage offset under `/proc/eem` (default 0 = stock voltage) | `cpuhvfs.ko` |
+| CPU | Overclock: the fastest operating point of both clusters can be raised at run time; values up to 3.5 GHz are accepted, which says nothing about what the chip reaches; stock after boot, see "CPU overclock" | kernel image |
+| CPU | Per-bank EEM voltage offset under `/proc/eem`, up to 70 steps (default 0 = stock voltage) | `cpuhvfs.ko` |
 | Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
 | Fixes | Leak and error-path fixes in PBM, JATM, FPSGO, EEM/cpufreq debug and a few other drivers | their modules |
 
@@ -385,15 +385,16 @@ modules: nothing has to be installed besides the kernel image.
 
 | Cluster | Stock | Accepted up to | After boot |
 |---|---|---|---|
-| `little`: Cortex-A55, cpu0-5 | 2.0 GHz | 2.8 GHz | stock |
-| `big`: Cortex-A76, cpu6-7 | 2.2 GHz | 3.2 GHz | stock |
+| `little`: Cortex-A55, cpu0-5 | 2.0 GHz | 3.5 GHz | stock |
+| `big`: Cortex-A76, cpu6-7 | 2.2 GHz | 3.5 GHz | stock |
 
-**This code was compiled but never run on a phone.** The limits in the
-table are what the code accepts, not frequencies the SoC is known to reach:
-they are 40 % and 45 % above stock, and published overclocks of the MT6789
-are in the range of 2.4 to 2.5 GHz. That is why the kernel starts at stock
-and the frequency is set at run time: a value that does not work then costs
-one restart instead of a phone that no longer boots.
+**Only the first version of this code has run on a phone; the measuring
+described below has not.** The limits in the table are what the code
+accepts, not frequencies the SoC is known to reach: they are 75 % and 59 %
+above stock, and published overclocks of the MT6789 are in the range of 2.4
+to 2.5 GHz. That is why the kernel starts at stock and the frequency is set
+at run time: a value that does not work then costs one restart instead of a
+phone that no longer boots.
 
 ### How it works
 
@@ -406,8 +407,38 @@ shared memory, and the same row in the driver's table so that cpufreq and
 apps show the new frequency. The row is only written while the cluster is
 on another row. Only this one row can change; the others stay stock.
 
-Whether the firmware of the A07 takes the new row is the first thing to
-find out. `status` shows it.
+The firmware has the last word. Its heat and power control can run a
+cluster slower than the row the kernel asks for, and cpufreq does not see
+that: `scaling_cur_freq`, and every monitor that reads it, shows the row
+that was asked for, not the clock. An overclocked row that the firmware
+does not run is worse than none. A cluster that is held back, or limited,
+falls to the next row of the table, and that row is slower than the stock
+top row was: 1.9 instead of 2.0 GHz, 2.1 instead of 2.2 GHz.
+
+So the kernel measures the clock itself, by timing a short loop on a core,
+and acts on the result:
+
+* A frequency written to `little_khz` or `big_khz` is tried at once. If the
+  cores do not reach it, the write fails and the row is what it was before.
+* A cluster that works on its top row is measured once a second. An
+  overclocked row that brings less than 2 % over the stock frequency is
+  replaced by the stock row. If a cluster runs below its stock frequency,
+  the overclocked rows of both clusters are replaced: the heat is shared.
+* The stock row also goes in, without measuring, while a frequency limit is
+  in force that allows the stock top frequency and not the new one. Such a
+  limit used to mean "the top row may be used".
+* A row that was taken out is tried again after 30 seconds. Each try that
+  fails doubles the wait, up to 8 minutes. Meanwhile `cpuinfo_max_freq`
+  shows the stock frequency, and `status` says what is going on.
+
+Measuring takes one core for about 0.1 ms, eight times a second, and only
+while the cluster is under load on its top row.
+
+On the one phone that has reported, the firmware put a changed row into the
+PLL: with 2800 and 3000 MHz set and both clusters on their top row, the PLL
+registers read 2.8 and 3.0 GHz. What the cores made of it has not been
+measured, and nothing is known about higher frequencies. The reports are in
+"If the phone is slower with an overclock" below.
 
 ### Using it
 
@@ -417,7 +448,9 @@ Root shell, parameters in `/sys/module/helioz_cpu_oc/parameters/`:
 |---|---|
 | `little_khz`, `big_khz` | Frequency of the top row in kHz. `0` = stock. Rounded down to a MHz. |
 | `little_uv`, `big_uv` | Lowest voltage of the top row in µV. `0` = the firmware decides (default). See "Voltage". |
-| `status` | Read only: what is set, and what the hardware reports. |
+| `check` | `Y` (default): measure the clock and act on it, as described above. `N`: keep a frequency whatever the cores do. |
+| `status` | Read only: what is set, what was measured, and what the hardware reports. |
+| `log` | Read only: the newest 16 messages of this code, with their age. The kernel log loses them quickly. |
 
     # cd /sys/module/helioz_cpu_oc/parameters
     # cat status
@@ -434,35 +467,153 @@ Go up in steps of 100 MHz and put load on the phone for a few minutes after
 each step. A frequency that is too high shows as a freeze, a sudden restart
 or apps that crash; after the restart the phone is at stock again.
 
-A write that is refused changes nothing. The error is `ERANGE` for a value
-above the accepted maximum or below stock, and `EBUSY` if the cluster could
-not be moved off its top row in time (try again). `status` keeps the number
-in `last request` (0 = done, -34 = `ERANGE`, -16 = `EBUSY`).
+A write that is refused changes nothing: the row is what it was before.
+`status` keeps the number in `last request` (0 = done).
+
+| Error, as the shell prints it | `last request` | Meaning |
+|---|---|---|
+| `ERANGE`, "Math result not representable" | -34 | Above the accepted maximum or below stock. |
+| `EBUSY`, "Device or resource busy" | -16 | The cluster could not be moved off its top row in time, or the phone is about to suspend. Try again. |
+| `EREMOTEIO`, "Remote I/O error" | -121 | The cores did not reach the frequency. `status` (`not taken`) and the kernel log say what they ran at. |
+| `EAGAIN`, "Try again" | -11 | A frequency limit between the stock frequency and the new one is in force; `status` names it. Remove the limit, then write again. |
 
 The lines of `status` that matter, for each cluster:
 
-* `top row set to` is what was asked for.
+* `top row set to` is what the table holds now.
+* `stock row for now, ... kHz waits: ...` appears while a row is taken out.
+  It gives the reason, either what the firmware ran the cluster at or the
+  limit that is in the way, and the time until the next try.
 * `csram row 0` is what the shared table holds.
-* `now: row N asked for, cpu clock ... kHz, vproc.. ... uV` is what the
-  hardware does at that moment: the clock is worked out from the PLL
-  registers, the voltage is read from the regulator. To read it while the
-  cluster is on its top row, hold it there for the moment:
-
-      # cd /sys/devices/system/cpu/cpufreq/policy6
-      # cat cpuinfo_max_freq > scaling_min_freq
-      # cat /sys/module/helioz_cpu_oc/parameters/status
-      # cat cpuinfo_min_freq > scaling_min_freq
-
-  (`policy6` is the big cluster, `policy0` the little one.) If the clock
-  shows the new frequency, the firmware follows the row. If it stays at the
-  stock frequency although row 0 is asked for, the firmware does not use
-  the row, and the new number is display only.
+* `now: row N asked for, cores measured at about ... kHz, pll ... kHz,
+  vproc.. ... uV` is the moment of the reading: the row cpufreq asks for,
+  the clock as measured on a core, the clock as the PLL registers have it,
+  and the voltage of the regulator.
+* `top row under load: about ... kHz with ... kHz set, N s ago` is the mean
+  of the last four measurements that were taken while the cluster worked on
+  its top row. This is the number to compare with the frequency that was
+  set. `when ... kHz was set the cores reached about ... kHz` is the look
+  that was taken when the value was written. `note: nobody has seen the
+  cores run at ... kHz yet` means neither has happened: the row was not in
+  use since it was set.
+* `note: the clock cannot be measured yet` means that the timing loop is
+  not calibrated. That is done on two stock rows when the first frequency
+  is set, and the two results have to agree; they do not while the firmware
+  holds the cluster back. It is tried again once a minute under load. Until
+  it works, a frequency is kept unmeasured.
+* `firmware heat control: limit, running, row limit, hottest core; target,
+  power budget` are the values the firmware's heat control publishes for
+  the cluster, as it writes them; -1 means that it has not set one.
 * `note: a limit of ... kHz keeps the top row out of use` appears when a
-  frequency limit is below the new top frequency. `scaling_max_freq` and
-  the next section explain most cases.
+  frequency limit is below the top row. `cpufreq: ... limits` shows the
+  limits that are in force.
+* `highest frequency allowed: scaling_max_freq says ... kHz, all requests
+  together ... kHz` splits that limit: the first number is what programs
+  wrote to `scaling_max_freq`, the second is the lowest of all requests,
+  those of kernel drivers included.
+* `... kHz at most was asked for N s ago ...` names who asked for a limit
+  below the top row: the program that wrote `scaling_max_freq`, or for a
+  driver the function that made the request. The line goes when the limit
+  is lifted.
+* `not taken: ...` follows a request that failed with -121 or -11.
 * `firmware values replaced` counts how often the firmware had written its
   own values back and the kernel put the row in again before using it.
 * `table kHz/uV` is the whole table of the firmware, with its voltages.
+
+### If the phone is slower with an overclock
+
+There are three different reasons, and `status` tells them apart. Read it
+while the benchmark runs, in this order.
+
+**1. A frequency limit keeps the top row out.** Then the cluster is on its
+second row at best, and that row is slower than the stock top row.
+
+    cpufreq: 1900000 kHz, limits 1900000 - 1900000 kHz
+    note: a limit of 1900000 kHz keeps the top row out of use
+    highest frequency allowed: scaling_max_freq says 1900000 kHz, all requests together 1900000 kHz
+    1900000 kHz at most was asked for 12 s ago through scaling_max_freq, by some-daemon (pid 812)
+
+The last two lines say whose limit it is. If `scaling_max_freq says` is the
+low number, a program wrote it there, and the line below names the program.
+If only `all requests together` is low, a kernel driver asked for it, and
+the line below names the function (`... by a driver ... in`). The overclock
+has no part in a limit below the stock frequency: the stock table would be
+held at the same row.
+
+**2. The chip is too hot.** `/sys/kernel/thermal/cpu_info` ends with the
+hottest core of each cluster in m°C, `/sys/kernel/thermal/ttj` is the
+temperature the firmware keeps the chip below. A chip at that temperature
+is slowed down whatever the table says, and a higher voltage is the fastest
+way to get there: at the same frequency the power goes up with the square
+of the voltage. 187.5 mV more on a row of 812.5 mV is about 50 % more
+power. Compare `voltage: ... uV at boot` with the voltage of row 0 in
+`csram row 0`; `/proc/eem/eem_offset`, where it exists, shows an offset that
+was set.
+
+A benchmark that runs for minutes does not measure the clock. It measures
+how much heat the phone gets rid of, and how much work the chip does for
+that heat. An overclock can make the first seconds faster. After them every
+extra millivolt lowers the result. The two ways to more voltage (see
+"Voltage") differ here. `little_uv` / `big_uv` raise the top row alone. An
+`eem_offset` is one number for a cluster, and the firmware is meant to add
+it to every row, also to the ones the chip is sent down to when it is hot.
+If it does, the chip does less work for the same heat on every row, and at
+the heat limit it is slower than with the stock table. `table kHz/uV` shows
+whether it does: write down the voltages of the rows below the top one
+after a restart, set the offset, and look again.
+
+**3. The firmware does not run the row.** That is what the measuring is for
+(`check=Y`): the frequency is not taken, or the stock row comes back while
+the firmware does not deliver:
+
+    big: 3000000 kHz asked for, the cores run at about 2075000 kHz; top row back to 2200000 kHz
+    little: stock row for 30 s: the firmware runs big at about 2070000 kHz, its stock top row is 2200000 kHz
+    little: stock row for 30 s: of 2800000 kHz the cores get about 2010000 kHz, the stock row gives 2000000 kHz
+    big: stock row for 30 s: a limit of 2200000 kHz is in force, it lets the stock top row through and not 3000000 kHz
+    little: top row at 2800000 kHz again
+
+These messages go to the kernel log, which this phone overwrites within
+minutes. The newest 16 of them stay in `log`:
+
+    # cat /sys/module/helioz_cpu_oc/parameters/log
+
+None of this makes the firmware deliver more. It makes sure that an
+overclock the firmware does not run costs nothing compared with stock, and
+it shows what the cores get. If a frequency is refused, go down in steps of
+100 MHz until one is taken and stays in under load.
+
+What to send when something is unclear, taken while the benchmark runs:
+
+    # cd /sys/module/helioz_cpu_oc/parameters
+    # cat status log
+    # cat /sys/kernel/thermal/cpu_info /sys/kernel/thermal/is_cpu_limit /sys/kernel/thermal/ttj
+    # cat /proc/eem/eem_cur_volt /proc/eem/eem_offset /proc/eem/eem_setclamp
+
+The last line only where `/proc/eem` exists. `cat: log: No such file` means
+that the kernel on the phone is older than this text.
+
+Three reports from one phone so far, all with 2800 / 3000 MHz set, a CPU
+benchmark below its stock result, and the first version of this code, which
+did not measure and had no `log`:
+
+* A screenshot.
+* `status` with both clusters on their second row, under a frequency limit
+  of 1.9 / 2.1 GHz. The owner had set that limit by hand. It is what case 1
+  looks like and says nothing about the overclock. The cores were at 94 and
+  96 °C with a target of 95 °C.
+* `status` without a limit, from a benchmark run: both clusters asked for
+  their top row, the PLL registers read 2.8 and 3.0 GHz, and the hottest
+  cores were at the target of 95 °C.
+
+In both, row 0 was 187.5 mV above its voltage at boot (812.5 and 762.5 mV).
+That is 30 steps, the most `eem_offset` took until now.
+
+The third report looks like case 2: a chip at its heat target, on a top row
+where the same work costs about half as much energy again as at the boot
+voltage. A chip at its heat limit has a fixed amount of heat to spend, so
+that can put a long benchmark below its stock result by itself. It is not
+proof. **How fast the cores ran on the top rows, and how much of the time
+the firmware kept them off, has not been seen**: that takes the measuring
+and `log`, which have not run on a phone yet.
 
 ### What changes besides the frequency, and what does not
 
@@ -472,15 +623,15 @@ The lines of `status` that matter, for each cluster:
 * A program that writes the stock top frequency into `scaling_max_freq`
   means "no limit". Such a value is moved up to the new top frequency, also
   when it is written again later. Every other limit is respected as it is.
+  A limit between the stock frequency and the new one puts the stock row
+  back for as long as it is in force.
 * With the battery at 15 % or less, MediaTek's power budget manager (PBM)
-  limits the CPU frequency. Its highest limit is the stock top frequency,
-  which is now below the top row, so the top row is not used then. This is
-  left as it is on purpose: the budget is worked out with the power of the
-  stock row.
-* Heat limits are applied inside the firmware. How they treat a changed top
-  row is not known; a limit that keeps the row out shows in `status` as a
-  clock below the new frequency while row 0 is asked for. A faster row is
-  hotter in any case.
+  limits the CPU frequency. Its highest limit is the stock top frequency.
+  While PBM limits, the stock row is back and the phone runs as stock: the
+  budget is worked out with the power of the stock row.
+* Heat limits are applied inside the firmware and cpufreq does not see
+  them. How they treat a changed top row is not known; that is what the
+  measuring is for. A faster row is hotter in any case.
 * For a suspend the stock row is put back and the cluster stays below it;
   after wake-up the row is written again before its first use.
 * After a change at run time, `stats/time_in_state` and Android's per-app
@@ -490,23 +641,56 @@ The lines of `status` that matter, for each cluster:
 
 ### Voltage
 
-A higher frequency needs a higher voltage at some point. Each row of the
-firmware's table carries a voltage, and `little_uv` / `big_uv` raise the
-voltage field of the top row; the firmware's own value stays whenever it is
-higher. Accepted are values from the stock voltage of the row up to 100 mV
-above it (`CONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV`) and never more than 1.2 V.
-`status` prints the stock voltage and the range.
+A higher frequency needs a higher voltage at some point. There are two ways
+to it. Both count in steps of 6.25 mV, and they do different things.
+
+**The top row alone: `little_uv` / `big_uv`.** Each row of the firmware's
+table carries a voltage, and these parameters raise the voltage field of
+the top row; the firmware's own value stays whenever it is higher. The rows
+below are not touched. Accepted are values from the voltage the
+row had at boot up to 437.5 mV above it (70 steps,
+`CONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV`) and never more than 1.2 V; on the A07,
+with 812.5 and 762.5 mV at boot, that is 1.2 V for both clusters. `status`
+prints the voltage the row had at boot and the range. The firmware changes
+the voltages of its table at run time; `csram row 0` and `table kHz/uV`
+show them as they are now.
 
 **It is not known whether the A07 firmware uses this field or only reports
-its voltages there.** Compare the regulator voltage in `status`, with the
-cluster on its top row, before and after a change. If `firmware values
-replaced: ... voltage` keeps counting, the firmware overwrites the field
-and the setting cannot be relied on. More voltage means more heat and wears
-the SoC out faster; the limits catch a typing error, they say nothing about
-what the chip tolerates.
+its voltages there.** Find out before a frequency depends on it: after a
+restart, with no `eem_offset` set, at the stock frequency, and with a value
+a little above `voltage: ... uV at boot`:
 
-`eem_offset` (see "Runtime tunables") is a second way to more voltage. It
-needs `cpuhvfs.ko` and is just as unverified on this phone.
+    # echo 0 > little_khz
+    # echo 900000 > little_uv
+    # cat status          (while all cores are busy)
+
+With `row 0 asked for` in the line `now:`, `vproc11` (little; `vproc12` for
+big) has to show the value. If it shows the voltage from boot, the firmware
+does not use the field, and a frequency that needs this voltage would
+freeze the phone. If `firmware values replaced: ... voltage` keeps
+counting, the firmware overwrites the field and the setting cannot be
+relied on.
+
+**The whole cluster: `eem_offset`** (see "Runtime tunables"; needs
+`cpuhvfs.ko`). It is one number for a cluster, which the kernel hands to
+the firmware. On the phone of the reports row 0 of both clusters was
+187.5 mV above its voltage at boot, which is what 30 steps give, so the
+firmware appears to take an offset there. Its price is in "If the phone is
+slower with an overclock", case 2. MediaTek accepts 30 steps; here up to 70
+are passed on to the firmware. Whether the firmware takes more than 30 is
+not known. After a write, read the file back and look at `table kHz/uV` in
+`status`: the voltages there are what counts. If they stop following, the
+firmware has a ceiling of its own. `eem_setclamp` may move it. In
+MediaTek's EEM code for the GPU, the one of this kind that can be read, the
+offset is added to every row, and a row never goes above its voltage in
+the unadjusted table plus the clamp; whether the CPU firmware does the same
+is not known.
+
+More voltage means more heat and wears the SoC out faster. The limits catch
+a typing error, they say nothing about what the chip tolerates. 70 steps
+are 437.5 mV: 1.25 V on a little cluster whose top row has 812.5 mV at
+boot, which is 2.4 times the power at the same frequency. No value above 30
+steps has run on a phone.
 
 ### Values from boot
 
@@ -519,7 +703,9 @@ these lines of `a17_defconfig`:
     CONFIG_HELIOZ_CPU_OC_BIG_BOOT_UV=0
 
 They are applied when the cpufreq driver is loaded, in the first seconds of
-every boot, before anything reads the frequency table. **If the phone
+every boot, before anything reads the frequency table. They are not
+measured at that moment; the checks begin with the first load on the top
+row. **If the phone
 cannot run at a built-in value, it does not get through boot any more**;
 the way out is to flash the previous boot image from download mode.
 
@@ -541,9 +727,13 @@ restart always begins at stock unless boot values are built in. With
 compiles `helioz_cpu_oc.c` for the PC (needs gcc) and runs it against a
 simulated firmware table, cpufreq core and governor. It checks the logic:
 which bits of the table change and when, that the top row is never written
-while a cluster is on it, what cpufreq is told, and that nothing is touched
-while no value is set. It says nothing about what the real firmware does
-with a changed row.
+while a cluster is on it, what cpufreq is told, that nothing is touched
+while no value is set, and what happens when the simulated firmware runs a
+cluster slower than the row that is asked for. The scenario `ceiling`
+goes to the highest frequency and voltage the configuration accepts; it is
+run a second time with the values of `a17_defconfig`. How the simulated
+firmware holds back is an assumption. The test says nothing about what the
+real firmware does with a changed row, or the chip with 3.5 GHz.
 
 ## Runtime tunables
 
@@ -557,4 +747,6 @@ A07 firmware does not have; `swap --add cpuhvfs` adds the second one.
 | `/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc` | SoC temperature in m°C below which the GPU thermal limiters are ignored; 0 = stock behaviour, 60000..95000, default 85000 |
 | `/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc` | Same gate for Samsung's `cpufreq_max_limit`; same range and default |
 | `/sys/module/thermal_interface/parameters/ttj_floor_mc` | Minimum target junction temperature in m°C; 0 = stock, 60000..95000, default 85000 |
-| `eem_offset` under `/proc/eem/` | Per-bank CPU EEM voltage offset, -30..30, default 0 (stock) |
+| `eem_offset` under `/proc/eem/` | Per-bank CPU EEM voltage offset in 6.25 mV steps, -30..70, default 0 (stock). Write `<bank> <steps>`; by MediaTek's header bank 0 is the little cluster and 1 the big one. A read shows what was written (`req_offset`) and what the firmware holds (`hw_offset`). See "Voltage" |
+| `eem_setclamp` under `/proc/eem/` | Per-bank clamp of the firmware's voltage adjustment; same steps, range and format, default 0 (stock). A read shows `req_clamp` and `hw_clamp` |
+| `eem_cur_volt` under `/proc/eem/` | Read only: asks the firmware for its tables as they are now and prints frequency and voltage code of every row. Read it before the two files above, whose `hw_` numbers come from the same report of the firmware |

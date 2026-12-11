@@ -12,6 +12,7 @@ set -e
 
 here=$(cd "$(dirname "$0")" && pwd)
 src="${here}/../../kernel-5.10/drivers/cpufreq"
+defconfig="${here}/../../kernel-5.10/arch/arm64/configs/a17_defconfig"
 verbose=""
 [ "${1:-}" = "-v" ] && verbose="verbose"
 
@@ -25,25 +26,50 @@ sed -n 's/^#include <\(.*\)>$/\1/p' "${src}/helioz_cpu_oc.c" | while read -r hea
 	: > "${tmp}/inc/${header}"
 done
 
-build() {
+# $1: name of the program, $2: the values of Kconfig, then compiler options.
+compile() {
+	program=$1
+	values=$2
+	shift 2
+	# shellcheck disable=SC2086
 	gcc -O1 -g -Wall -Wno-unused-function -Wno-unused-variable -Wno-format "$@" \
 		-include "${here}/mock.h" -I"${tmp}/inc" -I"${src}" \
-		-DKBUILD_MODNAME='"helioz_cpu_oc"' \
-		-DCONFIG_HELIOZ_CPU_OC_LITTLE_MAX_KHZ=2800000 \
-		-DCONFIG_HELIOZ_CPU_OC_BIG_MAX_KHZ=3200000 \
-		-DCONFIG_HELIOZ_CPU_OC_LITTLE_BOOT_KHZ=0 \
-		-DCONFIG_HELIOZ_CPU_OC_BIG_BOOT_KHZ=0 \
-		-DCONFIG_HELIOZ_CPU_OC_LITTLE_BOOT_UV=0 \
-		-DCONFIG_HELIOZ_CPU_OC_BIG_BOOT_UV=0 \
-		-DCONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV=100000 \
-		-o "${tmp}/test" "${here}/test.c"
+		-DKBUILD_MODNAME='"helioz_cpu_oc"' ${values} \
+		-o "${tmp}/${program}" "${here}/test.c"
 }
 
 # With the sanitizers of the compiler where they are installed.
-build -fsanitize=address,undefined -fno-sanitize-recover=undefined 2>/dev/null || build
+build() {
+	compile "$1" "$2" -fsanitize=address,undefined -fno-sanitize-recover=undefined 2>/dev/null ||
+		compile "$1" "$2"
+}
+
+# The scenarios count on these values.
+build test "-DCONFIG_HELIOZ_CPU_OC_LITTLE_MAX_KHZ=2800000 \
+	-DCONFIG_HELIOZ_CPU_OC_BIG_MAX_KHZ=3200000 \
+	-DCONFIG_HELIOZ_CPU_OC_LITTLE_BOOT_KHZ=0 \
+	-DCONFIG_HELIOZ_CPU_OC_BIG_BOOT_KHZ=0 \
+	-DCONFIG_HELIOZ_CPU_OC_LITTLE_BOOT_UV=0 \
+	-DCONFIG_HELIOZ_CPU_OC_BIG_BOOT_UV=0 \
+	-DCONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV=100000"
 
 rc=0
-for scenario in runtime boot early nodomain wrongdriver badvolt; do
+for scenario in runtime boot early limit bootlimit ceiling nodomain wrongdriver badvolt; do
 	"${tmp}/test" "${scenario}" ${verbose} || rc=1
 done
+
+# "ceiling" takes its values from the configuration, so it is run once more
+# with the ones the phone is built with.
+device=$(sed -n 's/^\(CONFIG_HELIOZ_CPU_OC_[A-Z_]*\)=\([0-9][0-9]*\)$/-D\1=\2/p' "${defconfig}" | tr '\n' ' ')
+if [ "$(echo "${device}" | wc -w)" -ne 7 ]; then
+	echo "run.sh: a17_defconfig does not set the seven values of HELIOZ_CPU_OC" >&2
+	exit 1
+fi
+value() {
+	sed -n "s/^CONFIG_HELIOZ_CPU_OC_$1=//p" "${defconfig}"
+}
+build test-device "${device}"
+echo "with the values of a17_defconfig ($(value LITTLE_MAX_KHZ) / $(value BIG_MAX_KHZ) kHz, $(value MAX_BOOST_UV) uV):"
+"${tmp}/test-device" ceiling ${verbose} || rc=1
+
 exit ${rc}
