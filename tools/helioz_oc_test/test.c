@@ -8,7 +8,8 @@
  * alone when it should. What a real firmware does with a changed table is
  * not modelled.
  *
- *   test runtime | boot | early | nodomain | wrongdriver | badvolt [verbose]
+ *   test runtime | boot | early | limit | bootlimit | nodomain | wrongdriver |
+ *        badvolt [verbose]
  */
 #include "mock.h"
 
@@ -16,19 +17,102 @@
 
 int log_on;
 struct cpumask possible_mask = { 0xff };
+struct cpumask online_mask = { 0xff };
 
 #define NDOM 2
 static u32 csram[NDOM][0x120 / 4];		/* one register block per domain */
 static u32 apmixed[0x1000 / 4];
 static u32 mcucfg[0x10000 / 4];
+static u32 therm[0x400 / 4];
 #define CSRAM_PHYS(k) ((k) ? 0x11bd30UL : 0x11bc10UL)
 #define APMIXED_PHYS 0x1000c000UL
 #define MCUCFG_PHYS 0x0c520100UL
+#define THERM_PHYS 0x114000UL
 #define IDX(k) csram[k][0x88 / 4]
+
+/* Time passes with sleeps and with the passes of the timing loop. */
+static u64 now_ns = 1000000000ULL;
+
+/*
+ * The firmware: it runs a domain at the frequency of the row that is asked
+ * for, as the table has it at that moment, unless it limits the domain:
+ *   fw_limit      no frequency above this one,
+ *   fw_row_limit  no row above this one,
+ *   fw_top_every  a top row that is not its own for one timed run in so
+ *                 many, counted from when the row was written; the next row
+ *                 for the others.
+ */
+static const unsigned int fw_stock_mhz[NDOM] = { 2000, 2200 };
+static unsigned int fw_limit[NDOM] = { UINT_MAX, UINT_MAX };
+static unsigned int fw_row_limit[NDOM], fw_top_every[NDOM], fw_runs[NDOM];
+static unsigned int fw_khz(int k)
+{
+	unsigned int row = max(min(IDX(k), 31u), fw_row_limit[k]);
+
+	if (!row && fw_top_every[k] && (csram[k][0] & 0xfff) != fw_stock_mhz[k] &&
+	    (fw_runs[k] - 1) % fw_top_every[k])
+		row = 1;
+	return min((csram[k][row] & 0xfff) * 1000, fw_limit[k]);
+}
+
+static u64 passes;
+static int cur_dom;
+static const unsigned int loop_ppm[NDOM] = { 2000000, 1000000 };	/* cycles per pass */
+static unsigned long busy_cpus;
+static int this_cpu;			/* where the code under test runs */
+static int probes, sleeps;
+
+/*
+ * The governor moves a domain to another row while it is looked at: in the
+ * timed run that comes after flip_run - 1 others, at pass flip_pass of it,
+ * or with flip_pass 0 before that run starts.
+ */
+static int flip_run[NDOM];
+static u64 flip_pass[NDOM], flip_armed;
+static int flips;
+
+void mock_pass(void)
+{
+	if (++passes == flip_armed) {
+		IDX(cur_dom) = 3;
+		flips++;
+	}
+}
+u64 ktime_get_mono_fast_ns(void)
+{
+	now_ns += passes * loop_ppm[cur_dom] / fw_khz(cur_dom);
+	passes = 0;
+	return now_ns;
+}
+unsigned long mock_jiffies(void) { return now_ns / (1000000000 / HZ); }
+/* The CPU the code under test runs on is not idle: it runs that code. */
+int idle_cpu(int cpu) { return cpu != this_cpu && !(busy_cpus >> cpu & 1); }
+int raw_smp_processor_id(void) { return this_cpu; }
+bool single_task_running(void) { return !(busy_cpus >> this_cpu & 1); }
+int smp_call_function_single(int cpu, void (*fn)(void *), void *info, int wait)
+{
+	if (!cpumask_test_cpu(cpu, &online_mask))
+		return -ENXIO;
+	cur_dom = cpu < 6 ? 0 : 1;
+	if (flip_run[cur_dom] && !--flip_run[cur_dom]) {
+		flip_armed = flip_pass[cur_dom];
+		if (!flip_armed) {
+			IDX(cur_dom) = 3;
+			flips++;
+		}
+	}
+	probes++;
+	fw_runs[cur_dom]++;
+	fn(info);
+	flip_armed = 0;
+	return 0;
+}
 
 static int violations;		/* row 0 written while the domain is on row 0 */
 static int allow_violation;
 static int row0_writes[NDOM];
+static unsigned int row0_limit[NDOM];	/* policy->max when row 0 was last written */
+static unsigned int cur_limit(int k);
 
 u32 readl(const void *addr) { return *(const u32 *)addr; }
 void writel(u32 val, void *addr)
@@ -38,6 +122,8 @@ void writel(u32 val, void *addr)
 	for (k = 0; k < NDOM; k++) {
 		if (addr == &csram[k][0]) {
 			row0_writes[k]++;
+			row0_limit[k] = cur_limit(k);
+			fw_runs[k] = 0;
 			if (IDX(k) == 0 && !allow_violation) {
 				violations++;
 				printf("  !! row 0 of domain %d written while in use\n", k);
@@ -61,6 +147,8 @@ void *ioremap(unsigned long phys, unsigned long size)
 		return (char *)apmixed + (phys - APMIXED_PHYS);
 	if (phys >= MCUCFG_PHYS && phys + size <= MCUCFG_PHYS + sizeof(mcucfg))
 		return (char *)mcucfg + (phys - MCUCFG_PHYS);
+	if (phys == THERM_PHYS && size == sizeof(therm))
+		return therm;
 	assert(!"unexpected ioremap");
 	return NULL;
 }
@@ -92,6 +180,7 @@ int kstrtouint(const char *s, unsigned int base, unsigned int *res)
 /* device tree */
 static int dt_no_domain;
 static struct device_node cpu_node[8], perf_node, hvfs_node, apmixed_node, mcucfg_node, reg_node[2];
+static struct device_node therm_node;
 
 struct device_node *of_cpu_device_node_get(int cpu) { return &cpu_node[cpu]; }
 int of_parse_phandle_with_args(struct device_node *np, const char *list, const char *cells,
@@ -121,6 +210,9 @@ int of_address_to_resource(struct device_node *np, int index, struct resource *r
 	} else if (np == &mcucfg_node) {
 		res->start = MCUCFG_PHYS;
 		res->end = res->start + 0x10000 - 1;
+	} else if (np == &therm_node) {
+		res->start = THERM_PHYS;
+		res->end = res->start + sizeof(therm) - 1;
 	} else {
 		return -EINVAL;
 	}
@@ -129,6 +221,8 @@ int of_address_to_resource(struct device_node *np, int index, struct resource *r
 struct device_node *of_find_compatible_node(struct device_node *from, const char *type,
 					    const char *compat)
 {
+	if (!strcmp(compat, "mediatek,therm_intf"))
+		return &therm_node;
 	return !strcmp(compat, "mediatek,cpufreq-hybrid") ? &hvfs_node : NULL;
 }
 struct device_node *of_parse_phandle(struct device_node *np, const char *name, int index)
@@ -236,6 +330,15 @@ static unsigned int qos_max(struct cpufreq_policy *p)
 			v = min(v, (unsigned int)p->constraints.req[i]->pnode.prio);
 	return v;
 }
+static unsigned int qos_min(struct cpufreq_policy *p)
+{
+	unsigned int i, v = 0;
+
+	for (i = 0; i < ARRAY_SIZE(p->constraints.req); i++)
+		if (p->constraints.req[i] && p->constraints.req[i]->type == FREQ_QOS_MIN)
+			v = max(v, (unsigned int)p->constraints.req[i]->pnode.prio);
+	return v;
+}
 static int qos_count(struct cpufreq_policy *p)
 {
 	unsigned int i, n = 0;
@@ -256,6 +359,7 @@ static struct freq_qos_request core_max_req[NDOM];
 static int pol_live[NDOM], pol_refs[NDOM];
 static int wish[NDOM];				/* the row the governor would like */
 static int gov_dead;
+static unsigned int cur_limit(int k) { return pol[k].max; }
 static struct notifier_block *policy_nb, *pm_nb;
 static switch_hook_t fast_hook, target_hook;
 
@@ -268,10 +372,17 @@ int register_trace_android_vh_cpufreq_target(switch_hook_t fn, void *data) { tar
 static int dom_of_cpu(int cpu) { return cpu < 6 ? 0 : 1; }
 static int dom_of(struct cpufreq_policy *p) { return p - pol; }
 
+/* Called once, by the next look-up of a policy: before any lock is taken. */
+static void (*get_hook)(void);
+
 struct cpufreq_policy *cpufreq_cpu_get(unsigned int cpu)
 {
 	int k = dom_of_cpu(cpu);
+	void (*hook)(void) = get_hook;
 
+	get_hook = NULL;
+	if (hook)
+		hook();
 	if (!pol_live[k] || !cpumask_test_cpu(cpu, pol[k].cpus))
 		return NULL;
 	pol_refs[k]++;
@@ -295,7 +406,7 @@ void refresh_frequency_limits(struct cpufreq_policy *p)
 	assert(p->rwsem.held);
 	p->max = min(qos_max(p), p->cpuinfo.max_freq);
 	p->max = max(p->max, tbl[k][nrows(k) - 1].frequency);
-	p->min = min(p->min, p->max);
+	p->min = min(max(qos_min(p), p->cpuinfo.min_freq), p->max);
 }
 
 /* One run of the governor: MediaTek's picks a row and hands over the EM frequency. */
@@ -303,13 +414,15 @@ static void gov_run(int k)
 {
 	struct cpufreq_policy *p = &pol[k];
 	unsigned int target;
-	int row, allowed = 0;
+	int row, allowed = 0, needed = nrows(k) - 1;
 
 	if (gov_dead || !pol_live[k])
 		return;
 	while (allowed < nrows(k) - 1 && tbl[k][allowed].frequency > p->max)
 		allowed++;
-	row = max(wish[k], allowed);
+	while (needed > allowed && tbl[k][needed].frequency < p->min)
+		needed--;
+	row = min(max(wish[k], allowed), needed);
 	target = min(max(em_freq[k][row], p->min), p->max);
 	fast_hook(NULL, p, target, target);
 	IDX(k) = row;				/* the driver */
@@ -349,8 +462,21 @@ long work_on_cpu(int cpu, long (*fn)(void *), void *arg)
 	return ret;
 }
 static int rcu_syncs;
-void synchronize_rcu(void) { rcu_syncs++; }
-void usleep_range(unsigned long lo, unsigned long hi) { }
+void synchronize_rcu(void) { rcu_syncs++; now_ns += 10000000; }
+void usleep_range(unsigned long lo, unsigned long hi) { sleeps++; now_ns += lo * 1000; }
+
+struct workqueue_struct *system_freezable_power_efficient_wq;
+static struct delayed_work *delayed;
+bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay)
+{
+	assert(!delayed || delayed == dw);
+	if (dw->work.pending)
+		return false;
+	dw->work.pending = 1;
+	dw->due = jiffies + delay;
+	delayed = dw;
+	return true;
+}
 
 /* ---- the code under test ---------------------------------------------- */
 
@@ -402,6 +528,24 @@ static void settle(void)
 	}
 	CHECK(!oc_lock.held);
 	CHECK_EQ(rail_refs, 0);
+}
+
+/* Let @ms pass: the watch runs when it is due, the rest follows. */
+static void pass_ms(unsigned int ms)
+{
+	u64 end = now_ns + (u64)ms * 1000000;
+
+	while (now_ns < end) {
+		now_ns += 4000000;
+		if (delayed && delayed->work.pending && time_after_eq(jiffies, delayed->due)) {
+			assert(!oc_lock.held);
+			delayed->work.pending = 0;
+			delayed->work.fn(&delayed->work);
+		}
+		settle();
+		gov_run(0);			/* there is load: the governor keeps running */
+		gov_run(1);
+	}
 }
 
 #define ROW(mhz, uv) (0x60000000u | ((u32)((uv) / 10) << 12) | (mhz))
@@ -745,12 +889,11 @@ static void test_runtime(void)
 		printf("%s", status());
 	CHECK(strstr(status(), "top row set to: 2400000 kHz, at least 1150000 uV") != NULL);
 	CHECK(strstr(status(), "csram row 0: 2400 MHz, 1150000 uV") != NULL);
-	CHECK(strstr(status(), "now: row 0 asked for, cpu clock 2399999 kHz, vproc12 1150000 uV") != NULL ||
-	      strstr(status(), "now: row 0 asked for, cpu clock 2400000 kHz, vproc12 1150000 uV") != NULL);
+	CHECK(strstr(status(), "now: row 0 asked for, cores measured at about 2400000 kHz, pll 2399999 kHz (0x001713b1 0x00100000), vproc12 1150000 uV") != NULL);
 	CHECK(strstr(status(), "little (cpu") != NULL && strstr(status(), "stock 2000000 kHz, up to 2800000 kHz accepted") != NULL);
 	CHECK(strstr(status(), "voltage: stock 1050000 uV, up to 1150000 uV accepted") != NULL);
 	mcucfg[0xa2a4 / 4] = 10 << 17;				/* the divider halves the clock */
-	CHECK(strstr(status(), "cpu clock 1199999 kHz") != NULL || strstr(status(), "cpu clock 1200000 kHz") != NULL);
+	CHECK(strstr(status(), "pll 1199999 kHz (0x001713b1 0x00140000)") != NULL);
 
 	/* the little cluster, independent of the big one */
 	go(0, 5);
@@ -881,6 +1024,751 @@ static void test_early(void)
 	CHECK_EQ(violations, 0);
 }
 
+/* Let time pass until @d was looked at @n more times. */
+static void looks(struct oc_dom *d, unsigned int n)
+{
+	unsigned int i, last = d->nseen;
+
+	for (i = 0; i < 5000 && n; i++) {
+		pass_ms(4);
+		if (d->nseen < last)		/* started over */
+			last = 0;
+		if (d->nseen > last) {
+			n -= d->nseen - last;
+			last = d->nseen;
+		}
+	}
+	CHECK_EQ(n, 0);
+}
+
+static int hooked, hook_ret;
+static void user_asks(void)
+{
+	hooked++;
+	hook_ret = param_big_khz.ops->set("2600000", &param_big_khz);
+}
+
+/* The firmware does not run what the table says. */
+static void test_limit(void)
+{
+	struct oc_dom *lit = &oc_doms[0], *big = &oc_doms[1];
+	u32 snap[NDOM][0x120 / 4];
+	int w, n;
+
+	firmware_boot();
+	CHECK_EQ(oc_init(), 0);
+	IDX(0) = IDX(1) = 3;
+	driver_probe(0);
+	driver_probe(1);
+	settle();
+	memcpy(snap, csram, sizeof(csram));
+	go(0, 4);
+	go(1, 4);
+
+	/*
+	 * While the firmware limits even the stock rows the loop cannot be
+	 * timed: 2000 and 1800 MHz are asked for, 1900 and 1800 run. Then a
+	 * frequency is taken without a look.
+	 */
+	fw_limit[1] = 1900000;
+	CHECK_EQ(set(&param_big_khz, "2500000"), 0);
+	CHECK_EQ(big->spin_ppm, 0);
+	CHECK(big->timing_tried);
+	CHECK_EQ(MHZ(1), 2500);
+	CHECK_EQ(row0_limit[1], 2100000);	/* written under the limit at the second row */
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK_EQ(pol[1].min, 725000);
+	CHECK_EQ(pol[1].max, 2500000);
+	CHECK(strstr(status(), "the clock cannot be measured yet") != NULL);
+	/* what cannot be measured is not judged; the timing is tried again later */
+	busy_cpus = 0xc0;
+	go(1, 0);
+	n = probes;
+	pass_ms(30000);
+	CHECK_EQ(probes, n);
+	CHECK(!big->paused);
+	fw_limit[1] = UINT_MAX;
+	pass_ms(35000);
+	CHECK_EQ(big->spin_ppm, 1000000);
+	CHECK(probes > n);
+	CHECK_EQ(MHZ(1), 2500);
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK_EQ(pol[1].min, 725000);
+	CHECK_EQ(pol[1].max, 2500000);
+	CHECK(strstr(status(), "the clock cannot be measured yet") == NULL);
+	pass_ms(6000);
+	CHECK(big->top_khz > 2495000 && big->top_khz < 2505000);
+	CHECK(strstr(status(), "top row under load: about 2500000 kHz") != NULL ||
+	      strstr(status(), "top row under load: about 2499") != NULL);
+	CHECK(strstr(status(), "now: row 0 asked for, cores measured at about 2500000 kHz") != NULL ||
+	      strstr(status(), "now: row 0 asked for, cores measured at about 2499") != NULL);
+	CHECK(!big->paused);
+	CHECK_EQ(set(&param_big_khz, "0"), 0);
+	CHECK_EQ(violations, 0);
+	busy_cpus = 0;
+	go(1, 4);
+
+	/* a frequency the firmware does not run is not taken, and the cores' is told */
+	fw_limit[0] = 2200000;
+	fw_limit[1] = 2075000;
+	w = row0_writes[1];
+	CHECK_EQ(set(&param_big_khz, "3000000"), -EREMOTEIO);
+	CHECK_EQ(row0_writes[1], w + 2);		/* in, and out again */
+	CHECK(!memcmp(snap[1], csram[1], 0x80));
+	CHECK_EQ(tbl[1][0].frequency, 2200000);
+	CHECK_EQ(pol[1].cpuinfo.max_freq, 2200000);
+	CHECK_EQ(pol[1].max, 2200000);
+	CHECK_EQ(pol[1].min, 725000);
+	CHECK_EQ(core_max_req[1].pnode.prio, 2200000);
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK_EQ(big->want_khz, 0);
+	CHECK_EQ(big->error, -EREMOTEIO);
+	CHECK_EQ(big->refused_khz, 3000000);
+	CHECK(big->refused_seen > 2070000 && big->refused_seen < 2080000);
+	CHECK(!big->paused);
+	CHECK(strstr(status(), "last request: -121") != NULL);
+	CHECK(strstr(status(), "not taken: 3000000 kHz, the cores ran at about 207") != NULL);
+	CHECK_EQ(set(&param_little_khz, "2800000"), -EREMOTEIO);
+	CHECK(lit->refused_seen > 2195000 && lit->refused_seen < 2205000);
+	CHECK_EQ(lit->spin_ppm, 2000000);
+	CHECK(!memcmp(snap[0], csram[0], 0x80));
+	CHECK_EQ(violations, 0);
+	/* what it does run is taken */
+	CHECK_EQ(set(&param_little_khz, "2200000"), 0);
+	CHECK_EQ(MHZ(0), 2200);
+	CHECK_EQ(row0_limit[0], 1900000);
+	CHECK_EQ(lit->want_khz, 2200000);
+	CHECK_EQ(qos_count(&pol[0]), 1);
+	CHECK_EQ(pol[0].min, 500000);
+	CHECK_EQ(set(&param_little_khz, "0"), 0);
+	pass_ms(2000);
+	CHECK(!delayed->work.pending);		/* nothing set: nobody watches */
+
+	/* status has the words of the firmware's heat control next to it */
+	therm[0x100 / 4] = 85000;
+	therm[0x110 / 4] = 0x27bc86aa;
+	therm[0x200 / 4 + 1] = 2075000;
+	therm[0x210 / 4 + 1] = 2074000;
+	therm[0x220 / 4 + 1] = 84123;
+	therm[0x260 / 4 + 1] = 2;
+	CHECK(strstr(status(), "firmware heat control: limit 2075000, running 2074000, row limit 2, hottest core 84123; target 85000, power budget -1") != NULL);
+
+	/*
+	 * Heat. Both rows are delivered when they are asked for. Under load the
+	 * firmware takes the big cores to the second row, 2100 MHz where the
+	 * stock top row is 2200: both overclocked rows go out.
+	 */
+	fw_limit[0] = fw_limit[1] = UINT_MAX;
+	CHECK_EQ(set(&param_little_khz, "2800000"), 0);
+	CHECK_EQ(set(&param_big_khz, "3000000"), 0);
+	busy_cpus = 0xff;
+	go(0, 0);
+	go(1, 0);
+	pass_ms(6000);
+	CHECK(!lit->paused && !big->paused);
+	CHECK(lit->top_khz > 2795000 && lit->top_khz < 2805000);
+	CHECK(big->top_khz > 2995000 && big->top_khz < 3005000);
+	fw_row_limit[1] = 1;
+	pass_ms(2500);				/* the mean of four looks decides, not one */
+	CHECK(!lit->paused && !big->paused);
+	pass_ms(3000);
+	CHECK(lit->paused && big->paused);
+	CHECK(lit->held == big && big->held == big);
+	CHECK(big->held_khz >= 2100000 && big->held_khz < 2134000);
+	CHECK(!memcmp(snap[0], csram[0], 0x80) && !memcmp(snap[1], csram[1], 0x80));
+	CHECK_EQ(tbl[0][0].frequency, 2000000);
+	CHECK_EQ(tbl[1][0].frequency, 2200000);
+	CHECK_EQ(pol[0].cpuinfo.max_freq, 2000000);
+	CHECK_EQ(pol[1].cpuinfo.max_freq, 2200000);
+	CHECK_EQ(pol[1].max, 2200000);
+	CHECK_EQ(core_max_req[1].pnode.prio, 2200000);
+	CHECK_EQ(lit->want_khz, 2800000);
+	CHECK_EQ(big->want_khz, 3000000);
+	CHECK_EQ(lit->retry, 30);
+	CHECK_EQ(big->retry, 30);
+	CHECK_EQ(qos_count(&pol[0]), 1);
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK(strstr(status(), "stock row for now, 2800000 kHz waits: the firmware held big at about 21") != NULL);
+	CHECK(strstr(status(), "stock row for now, 3000000 kHz waits: the firmware held big at about 21") != NULL);
+	CHECK_EQ(violations, 0);
+	pass_ms(1000);
+	CHECK_EQ(pol[1].cur, 2200000);		/* what cpufreq says is what there is to have */
+
+	/* as long as a stock row is held back too, nothing is tried */
+	w = row0_writes[0] + row0_writes[1];
+	pass_ms(60000);
+	CHECK_EQ(row0_writes[0] + row0_writes[1], w);
+	CHECK(lit->paused && big->paused);
+	CHECK(big->top_khz >= 2095000 && big->top_khz < 2105000);
+	/* the firmware lets go: both rows come back */
+	fw_row_limit[1] = 0;
+	pass_ms(6000);
+	CHECK(!lit->paused && !big->paused);
+	CHECK_EQ(MHZ(0), 2800);
+	CHECK_EQ(MHZ(1), 3000);
+	CHECK_EQ(tbl[1][0].frequency, 3000000);
+	CHECK_EQ(pol[1].max, 3000000);
+	CHECK_EQ(core_max_req[1].pnode.prio, 3000000);
+	CHECK_EQ(qos_count(&pol[0]), 1);
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK_EQ(pol[1].min, 725000);
+	/* held back again soon after: the wait doubles */
+	fw_row_limit[1] = 2;
+	pass_ms(6000);
+	CHECK(lit->paused && big->paused);
+	CHECK_EQ(big->retry, 60);
+	CHECK_EQ(lit->retry, 60);
+
+	/* the user asks again meanwhile: looked at at once, and the wait goes on */
+	CHECK_EQ(set(&param_big_khz, "3000000"), -EREMOTEIO);
+	CHECK(big->paused);
+	CHECK_EQ(big->want_khz, 3000000);
+	CHECK(!memcmp(snap[1], csram[1], 0x80));
+	/* back to stock by hand: nothing is left to try on that domain */
+	CHECK_EQ(set(&param_big_khz, "0"), 0);
+	CHECK(!big->paused);
+	CHECK_EQ(big->want_khz, 0);
+	CHECK(lit->paused);
+	/* a domain that is not overclocked itself still counts when it is held back */
+	w = row0_writes[0];
+	pass_ms(70000);
+	CHECK_EQ(row0_writes[0], w);
+	CHECK(lit->paused);
+	fw_row_limit[1] = 0;
+	pass_ms(6000);
+	CHECK(!lit->paused);
+	CHECK_EQ(MHZ(0), 2800);
+	/* delivered for two minutes: the next wait starts short again */
+	pass_ms(125000);
+	CHECK(!lit->paused);
+	CHECK_EQ(lit->retry, 0);
+	fw_row_limit[1] = 3;
+	pass_ms(6000);
+	CHECK(lit->paused);
+	CHECK(lit->held == big);
+	CHECK_EQ(lit->retry, 30);
+	CHECK(!memcmp(snap[0], csram[0], 0x80));
+	fw_row_limit[1] = 0;
+	CHECK_EQ(set(&param_little_khz, "0"), 0);
+	CHECK(!lit->paused);
+	/* nothing overclocked any more: nothing is measured either */
+	n = probes;
+	pass_ms(70000);
+	CHECK_EQ(probes, n);
+	CHECK(!delayed->work.pending);
+	CHECK(!memcmp(snap[0], csram[0], 0x80) && !memcmp(snap[1], csram[1], 0x80));
+
+	/*
+	 * A row that arrives, but no faster than the stock row: that row goes
+	 * out, the other domain keeps its own.
+	 */
+	CHECK_EQ(set(&param_little_khz, "2300000"), 0);
+	CHECK_EQ(set(&param_big_khz, "2500000"), 0);
+	go(0, 0);
+	go(1, 0);
+	fw_limit[1] = 2210000;
+	pass_ms(6000);
+	CHECK(big->paused);
+	CHECK(big->held == big);
+	CHECK(!lit->paused);
+	CHECK_EQ(MHZ(0), 2300);
+	CHECK(!memcmp(snap[1], csram[1], 0x80));
+	CHECK_EQ(big->retry, 30);
+	/* the try after the wait looks first, and finds the same */
+	w = row0_writes[1];
+	pass_ms(26000);
+	CHECK_EQ(row0_writes[1], w);
+	pass_ms(4000);
+	CHECK_EQ(row0_writes[1], w + 2);
+	CHECK(big->paused);
+	CHECK_EQ(big->retry, 60);
+	CHECK(!memcmp(snap[1], csram[1], 0x80));
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK_EQ(pol[1].min, 725000);
+	CHECK(strstr(status(), "stock row for now, 2500000 kHz waits: the firmware held big at about 22") != NULL);
+	/* a frequency the firmware runs ends the wait */
+	fw_limit[1] = 2300000;
+	CHECK_EQ(set(&param_big_khz, "2150000"), -ERANGE);
+	CHECK(big->paused);
+	CHECK_EQ(set(&param_big_khz, "2300000"), 0);
+	CHECK(!big->paused);
+	CHECK_EQ(big->want_khz, 2300000);
+	CHECK_EQ(big->retry, 0);
+	CHECK_EQ(MHZ(1), 2300);
+	go(1, 0);
+	pass_ms(6000);
+	CHECK(!big->paused && !lit->paused);
+	fw_limit[1] = UINT_MAX;
+
+	/*
+	 * The firmware runs an overclocked row for one run in three and the
+	 * next row for the others. It can run the frequency, so a request is
+	 * taken; what arrives on average beats the stock row, so it stays.
+	 */
+	fw_top_every[0] = 3;
+	CHECK_EQ(set(&param_little_khz, "2800000"), 0);
+	go(0, 0);
+	pass_ms(8000);
+	CHECK(!lit->paused);
+	CHECK(lit->top_khz > 2100000 && lit->top_khz < 2300000);
+	CHECK_EQ(MHZ(0), 2800);
+	/* one in ten is no gain: 1900 MHz mostly, where the stock row is 2000 */
+	fw_top_every[0] = 10;
+	pass_ms(8000);
+	CHECK(lit->paused);
+	CHECK(lit->held == lit);
+	CHECK(lit->held_khz > 1900000 && lit->held_khz < 2040000);
+	CHECK_EQ(lit->retry, 30);
+	CHECK(!memcmp(snap[0], csram[0], 0x80));
+	CHECK(!big->paused);
+	/*
+	 * The try after the wait is judged by what arrives on average too:
+	 * one run of the eight at 2800 MHz does not bring the row back.
+	 */
+	w = row0_writes[0];
+	pass_ms(31000);
+	CHECK_EQ(row0_writes[0], w + 2);
+	CHECK(lit->paused);
+	CHECK_EQ(lit->retry, 60);
+	CHECK(lit->held == lit);
+	CHECK(lit->held_khz > 1900000 && lit->held_khz < 2040000);
+	CHECK_EQ(lit->error, 0);			/* the request itself was taken */
+	CHECK(strstr(status(), "not taken") == NULL);
+	CHECK(!memcmp(snap[0], csram[0], 0x80));
+	/*
+	 * The wait doubles up to eight minutes, also while the stock row is in
+	 * use and delivered all the time.
+	 */
+	pass_ms(60000);
+	CHECK_EQ(lit->retry, 120);
+	pass_ms(120000);
+	CHECK_EQ(lit->retry, 240);
+	pass_ms(240000);
+	CHECK_EQ(lit->retry, 480);
+	CHECK_EQ(row0_writes[0], w + 8);		/* four tries so far, in and out */
+	pass_ms(480000);
+	CHECK_EQ(lit->retry, 480);
+	CHECK_EQ(row0_writes[0], w + 10);
+	CHECK(lit->paused);
+	CHECK(lit->top_khz > 1995000 && lit->top_khz < 2005000);	/* the stock row, as measured */
+	CHECK_EQ(qos_count(&pol[0]), 1);
+	CHECK_EQ(pol[0].min, 500000);
+	CHECK_EQ(pol[0].max, 2000000);
+	fw_top_every[0] = 0;
+	CHECK_EQ(set(&param_little_khz, "0"), 0);
+	CHECK_EQ(violations, 0);
+
+	/*
+	 * The governor moves the domain while it is looked at. Runs that were
+	 * not on the top row from start to end say nothing about it.
+	 */
+	CHECK_EQ(set(&param_big_khz, "2500000"), 0);
+	go(1, 0);
+	pass_ms(6000);
+	CHECK(big->top_khz > 2495000 && big->top_khz < 2505000);
+	n = flips;
+	for (w = 0; w < 6; w++) {
+		flip_run[1] = 5;			/* before the last four runs of a look */
+		looks(big, 1);
+	}
+	CHECK_EQ(flips, n + 6);
+	CHECK(!big->paused);
+	CHECK(big->top_khz > 2495000 && big->top_khz < 2505000);
+	for (w = 0; w < 6; w++) {
+		flip_run[1] = 8;			/* in the middle of the last run */
+		flip_pass[1] = 100000;
+		looks(big, 1);
+	}
+	flip_pass[1] = 0;
+	CHECK_EQ(flips, n + 12);
+	CHECK(!big->paused);
+	CHECK(big->top_khz > 2495000 && big->top_khz < 2505000);
+	/* a look with too few runs left is no look at all */
+	w = big->nseen;
+	flip_run[1] = 3;
+	pass_ms(1100);
+	CHECK_EQ(flips, n + 13);
+	CHECK_EQ(big->nseen, w);
+	looks(big, 1);
+
+	/* looks that lie far apart do not add up: four new ones are needed */
+	fw_row_limit[1] = 1;
+	looks(big, 2);
+	CHECK(!big->paused);
+	go(1, 4);				/* off the top row for a while */
+	pass_ms(11000);
+	go(1, 0);
+	looks(big, 2);
+	CHECK(!big->paused);
+	fw_row_limit[1] = 0;
+	pass_ms(6000);
+	CHECK(!big->paused);
+	CHECK(big->top_khz > 2495000 && big->top_khz < 2505000);
+
+	/*
+	 * A request arrives after the looks have condemned a row, and before
+	 * the row is taken out: the new row has not been looked at, it stays.
+	 */
+	fw_top_every[1] = 10;
+	hooked = 0;
+	get_hook = user_asks;
+	for (w = 0; w < 2000 && !hooked; w++)
+		pass_ms(4);
+	CHECK_EQ(hooked, 1);
+	CHECK_EQ(hook_ret, 0);
+	CHECK(!big->paused);
+	CHECK_EQ(MHZ(1), 2600);
+	CHECK_EQ(big->want_khz, 2600000);
+	pass_ms(6000);				/* judged on its own account then */
+	CHECK(big->paused);
+	fw_top_every[1] = 0;
+	CHECK_EQ(set(&param_big_khz, "2400000"), 0);
+	CHECK(!big->paused);
+
+	/* a top row that is asked for by an idle cluster is not measured */
+	go(1, 0);
+	go(0, 4);
+	busy_cpus = 0x3f;
+	this_cpu = 6;				/* running this code there is no load */
+	n = probes;
+	w = sleeps;
+	pass_ms(5000);
+	CHECK_EQ(probes, n);
+	CHECK_EQ(sleeps, w);
+	this_cpu = 0;
+	busy_cpus = 0xff;
+	pass_ms(1100);
+	CHECK(probes > n);
+
+	/*
+	 * From the notice of a suspend to its end nothing is looked at, no
+	 * row comes back, and no request is taken.
+	 */
+	fw_row_limit[1] = 2;
+	pass_ms(6000);
+	CHECK(big->paused);
+	fw_row_limit[1] = 0;
+	pass_ms(25000);
+	CHECK(big->paused);
+	pm_nb->notifier_call(pm_nb, PM_SUSPEND_PREPARE, NULL);
+	n = probes;
+	w = row0_writes[1];
+	pass_ms(10000);				/* the wait ends meanwhile */
+	CHECK_EQ(probes, n);
+	CHECK_EQ(row0_writes[1], w);
+	CHECK(big->paused);
+	CHECK_EQ(set(&param_big_khz, "2300000"), -EBUSY);
+	CHECK_EQ(set(&param_little_uv, "1050000"), -EBUSY);
+	CHECK_EQ(row0_writes[0] + row0_writes[1], w + row0_writes[0]);
+	CHECK_EQ(big->want_khz, 2400000);
+	CHECK(!memcmp(snap[0], csram[0], 0x80) && !memcmp(snap[1], csram[1], 0x80));
+	pm_nb->notifier_call(pm_nb, PM_POST_SUSPEND, NULL);
+	settle();
+	pass_ms(1500);
+	CHECK(!big->paused);
+	CHECK_EQ(MHZ(1), 2400);
+	CHECK(probes > n);
+	/* looks from before a suspend say nothing after it */
+	looks(big, 4);
+	fw_row_limit[1] = 1;
+	looks(big, 2);				/* a third one would decide */
+	CHECK(!big->paused);
+	pm_nb->notifier_call(pm_nb, PM_SUSPEND_PREPARE, NULL);
+	pm_nb->notifier_call(pm_nb, PM_POST_SUSPEND, NULL);
+	settle();
+	looks(big, 1);
+	CHECK(!big->paused);
+	fw_row_limit[1] = 0;
+	pass_ms(6000);
+	CHECK(!big->paused);
+	/* with a row in: the firmware sleeps with its own, and ours is back when used */
+	pm_nb->notifier_call(pm_nb, PM_SUSPEND_PREPARE, NULL);
+	CHECK_EQ(big->park, OC_PARKED);
+	CHECK(!memcmp(snap[1], csram[1], 0x80));
+	n = probes;
+	pass_ms(5000);
+	CHECK_EQ(probes, n);
+	pm_nb->notifier_call(pm_nb, PM_POST_SUSPEND, NULL);
+	settle();
+	pass_ms(3000);
+	CHECK(probes > n);
+	CHECK_EQ(MHZ(1), 2400);
+	CHECK_EQ(big->park, OC_ACTIVE);
+	CHECK(!big->paused);
+	CHECK_EQ(violations, 0);
+
+	/* check=N: a frequency is kept without a look, whatever the firmware does */
+	oc_check = false;
+	fw_limit[1] = 2075000;
+	CHECK_EQ(set(&param_big_khz, "3000000"), 0);
+	CHECK_EQ(MHZ(1), 3000);
+	go(1, 0);
+	n = probes;
+	pass_ms(10000);
+	CHECK_EQ(probes, n);
+	CHECK(!big->paused);
+	oc_check = true;			/* switched on: looked at again */
+	pass_ms(6000);
+	CHECK(big->paused);
+	CHECK(!memcmp(snap[1], csram[1], 0x80));
+	oc_check = false;			/* switched off: the row goes in at once */
+	pass_ms(1100);
+	CHECK(!big->paused);
+	CHECK_EQ(MHZ(1), 3000);
+	CHECK_EQ(violations, 0);
+	oc_check = true;
+	fw_limit[1] = UINT_MAX;
+
+	/*
+	 * A limit that allows the stock top row and not ours, here the power
+	 * budget at its highest step: the governor would be left with the row
+	 * before the top one. The stock row goes in until the limit is gone.
+	 */
+	{
+		struct freq_qos_request pbm = { 0 };
+
+		CHECK_EQ(set(&param_big_khz, "2400000"), 0);
+		go(1, 0);
+		pass_ms(3000);
+		CHECK_EQ(MHZ(1), 2400);
+		freq_qos_add_request(&pol[1].constraints, &pbm, FREQ_QOS_MAX, 2200000);
+		settle();
+		CHECK_EQ(pol[1].max, 2200000);
+		w = row0_writes[1];
+		pass_ms(1100);
+		CHECK(big->paused);
+		CHECK_EQ(big->limit_khz, 2200000);
+		CHECK_EQ(big->retry, 30);
+		CHECK_EQ(row0_writes[1], w + 1);
+		CHECK(!memcmp(snap[1], csram[1], 0x80));
+		CHECK_EQ(tbl[1][0].frequency, 2200000);
+		CHECK_EQ(pol[1].cpuinfo.max_freq, 2200000);
+		go(1, 0);
+		CHECK_EQ(IDX(1), 0);			/* the top row, as the limit means it */
+		CHECK_EQ(pol[1].cur, 2200000);
+		CHECK_EQ(big->want_khz, 2400000);
+		CHECK(strstr(status(), "2400000 kHz waits: a limit of 2200000 kHz is in force") != NULL);
+		/* tried again after the wait, and taken out again */
+		pass_ms(30000);
+		CHECK_EQ(row0_writes[1], w + 3);
+		CHECK(big->paused);
+		CHECK_EQ(big->retry, 60);
+		CHECK_EQ(big->limit_khz, 2200000);
+		CHECK(!memcmp(snap[1], csram[1], 0x80));
+		/* the wait is kept with check=N too: nothing was measured here */
+		oc_check = false;
+		pass_ms(10000);
+		CHECK_EQ(row0_writes[1], w + 3);
+		CHECK(big->paused);
+		oc_check = true;
+		/* a request is not taken meanwhile, and says why */
+		CHECK_EQ(set(&param_big_khz, "2500000"), -EAGAIN);
+		CHECK_EQ(row0_writes[1], w + 5);
+		CHECK(big->paused);
+		CHECK_EQ(big->want_khz, 2400000);
+		CHECK(!memcmp(snap[1], csram[1], 0x80));
+		CHECK(strstr(status(), "not taken: 2500000 kHz, a limit of 2200000 kHz was in force") != NULL);
+		/* the limit goes: back at the next try */
+		freq_qos_remove_request(&pbm);
+		settle();
+		pass_ms(60000);
+		CHECK(!big->paused);
+		CHECK_EQ(big->limit_khz, 0);
+		CHECK_EQ(MHZ(1), 2400);
+		CHECK_EQ(pol[1].max, 2400000);
+		CHECK_EQ(qos_count(&pol[1]), 1);
+
+		/* why a row stays out is what the newest try found */
+		CHECK_EQ(set(&param_big_khz, "2400000"), 0);
+		fw_row_limit[1] = 2;
+		go(1, 0);
+		pass_ms(6000);
+		CHECK(big->paused);
+		CHECK_EQ(big->limit_khz, 0);
+		fw_row_limit[1] = 0;
+		freq_qos_add_request(&pol[1].constraints, &pbm, FREQ_QOS_MAX, 2200000);
+		settle();
+		pass_ms(31000);
+		CHECK(big->paused);
+		CHECK_EQ(big->limit_khz, 2200000);
+		CHECK(strstr(status(), "a limit of 2200000 kHz is in force") != NULL);
+		fw_top_every[1] = 10;
+		freq_qos_remove_request(&pbm);
+		settle();
+		pass_ms(61000);
+		CHECK(big->paused);
+		CHECK_EQ(big->limit_khz, 0);
+		CHECK(big->held == big);
+		CHECK(strstr(status(), "the firmware held big at about") != NULL);
+		CHECK(strstr(status(), "not taken") == NULL);
+		fw_top_every[1] = 0;
+		CHECK_EQ(set(&param_big_khz, "2400000"), 0);
+		CHECK(!big->paused);
+		CHECK_EQ(MHZ(1), 2400);
+		go(1, 0);
+		pass_ms(3000);
+
+		/* a limit below the stock frequency shuts every top row out: nothing to do */
+		freq_qos_add_request(&pol[1].constraints, &pbm, FREQ_QOS_MAX, 1800000);
+		settle();
+		w = row0_writes[1];
+		pass_ms(5000);
+		CHECK(!big->paused);
+		CHECK_EQ(row0_writes[1], w);
+		CHECK(strstr(status(), "note: a limit of 1800000 kHz keeps the top row out of use") != NULL);
+		freq_qos_remove_request(&pbm);
+		settle();
+
+		/* a limit of user space between the two does the same */
+		sysfs_max(1, 2300000);
+		pass_ms(1100);
+		CHECK(big->paused);
+		CHECK_EQ(big->limit_khz, 2300000);
+		CHECK_EQ(MHZ(1), 2200);
+		go(1, 0);
+		CHECK_EQ(IDX(1), 0);
+		/* a request above the limit is not taken, one below it is */
+		CHECK_EQ(set(&param_big_khz, "2400000"), -EAGAIN);
+		CHECK(big->paused);
+		CHECK_EQ(set(&param_big_khz, "2300000"), 0);
+		CHECK(!big->paused);
+		CHECK_EQ(big->limit_khz, 0);
+		CHECK_EQ(MHZ(1), 2300);
+		go(1, 0);
+		CHECK_EQ(IDX(1), 0);
+		pass_ms(3000);
+		CHECK(!big->paused);
+		sysfs_max(1, 2350000);
+		CHECK_EQ(set(&param_big_khz, "2400000"), -EAGAIN);	/* the old row stays */
+		CHECK_EQ(MHZ(1), 2300);
+		CHECK_EQ(core_max_req[1].pnode.prio, 2350000);
+		pass_ms(3000);
+		CHECK(!big->paused);
+		/* "no limit" as programs say it: the stock top frequency */
+		sysfs_max(1, 2200000);
+		CHECK_EQ(core_max_req[1].pnode.prio, 2300000);
+		CHECK_EQ(set(&param_big_khz, "3000000"), 0);
+		CHECK_EQ(core_max_req[1].pnode.prio, 3000000);
+		pass_ms(3000);
+		CHECK(!big->paused);
+		CHECK_EQ(MHZ(1), 3000);
+		CHECK_EQ(violations, 0);
+	}
+
+	/* a policy that goes and comes back starts over with the value */
+	fw_row_limit[1] = 2;
+	pass_ms(6000);
+	CHECK(big->paused);
+	fw_row_limit[1] = 0;
+	driver_remove(1);
+	driver_probe(1);
+	settle();
+	CHECK(!big->paused);
+	CHECK_EQ(MHZ(1), 3000);
+	CHECK_EQ(tbl[1][0].frequency, 3000000);
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	/* a row that stays in while the policy is away is watched again afterwards */
+	driver_remove(1);
+	pass_ms(2000);
+	CHECK(!delayed->work.pending);
+	driver_probe(1);
+	settle();
+	CHECK_EQ(MHZ(1), 3000);
+	CHECK(delayed->work.pending);
+	go(1, 0);
+	fw_row_limit[1] = 2;
+	pass_ms(6000);
+	CHECK(big->paused);
+	fw_row_limit[1] = 0;
+
+	/* the CPUs to measure on are gone: taken unmeasured rather than refused */
+	CHECK_EQ(set(&param_big_khz, "0"), 0);
+	big->spin_ppm = 0;
+	online_mask.bits = 0x3f;
+	go(1, 4);
+	CHECK_EQ(set(&param_big_khz, "2600000"), 0);
+	CHECK_EQ(MHZ(1), 2600);
+	CHECK_EQ(big->spin_ppm, 0);
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK_EQ(pol[1].min, 725000);
+	online_mask.bits = 0xff;
+	CHECK_EQ(set(&param_big_khz, "0"), 0);
+	CHECK(!memcmp(snap[0], csram[0], 0x80) && !memcmp(snap[1], csram[1], 0x80));
+	CHECK_EQ(violations, 0);
+}
+
+/* Values from boot are not looked at when they go in; the watch does that. */
+static void test_bootlimit(void)
+{
+	struct oc_dom *lit = &oc_doms[0], *big = &oc_doms[1];
+	u32 snap[NDOM][0x120 / 4];
+	int n;
+
+	firmware_boot();
+	memcpy(snap, csram, sizeof(csram));
+	CHECK_EQ(param_big_khz.ops->set("2500000", &param_big_khz), 0);
+	CHECK_EQ(oc_init(), 0);
+	fw_limit[1] = 2100000;
+	IDX(0) = IDX(1) = 0;
+	driver_probe(0);
+	driver_probe(1);
+	settle();
+	CHECK_EQ(MHZ(1), 2500);
+	CHECK_EQ(big->spin_ppm, 0);
+	CHECK(delayed && delayed->work.pending);
+
+	/* idle: nothing is measured, and the loop is not timed for nothing */
+	n = probes;
+	go(0, 5);
+	go(1, 5);
+	pass_ms(5000);
+	CHECK_EQ(probes, n);
+	CHECK(!big->timing_tried);
+	/* busy on the top row: the loop is timed on two stock rows, then the row is judged */
+	busy_cpus = 0xc0;
+	go(1, 0);
+	pass_ms(1500);
+	CHECK_EQ(big->spin_ppm, 1000000);
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK_EQ(pol[1].min, 725000);
+	CHECK_EQ(pol[1].max, 2500000);
+	CHECK(!big->paused);
+	pass_ms(5000);
+	CHECK(big->paused);
+	CHECK(big->held == big);
+	CHECK(!memcmp(snap[1], csram[1], 0x80));
+	CHECK_EQ(tbl[1][0].frequency, 2200000);
+	CHECK_EQ(pol[1].cpuinfo.max_freq, 2200000);
+	CHECK_EQ(big->want_khz, 2500000);
+	CHECK_EQ(violations, 0);
+
+	/*
+	 * The little cores were never overclocked. Busy on their top row, they
+	 * are measured as well, and while the firmware holds them back the big
+	 * row does not come back.
+	 */
+	fw_limit[1] = UINT_MAX;
+	fw_row_limit[0] = 2;
+	busy_cpus = 0xff;
+	go(0, 0);
+	n = row0_writes[1];
+	pass_ms(70000);
+	CHECK_EQ(lit->spin_ppm, 2000000);
+	CHECK(lit->top_khz >= 1795000 && lit->top_khz < 1805000);
+	CHECK(big->paused);
+	CHECK_EQ(row0_writes[1], n);
+	CHECK_EQ(row0_writes[0], 0);		/* never written at all */
+	CHECK_EQ(qos_count(&pol[0]), 1);
+	CHECK_EQ(pol[0].min, 500000);
+	CHECK_EQ(pol[0].max, 2000000);
+	fw_row_limit[0] = 0;
+	pass_ms(6000);
+	CHECK(!big->paused);
+	CHECK_EQ(MHZ(1), 2500);
+	CHECK(!memcmp(snap[0], csram[0], 0x80));
+	CHECK_EQ(violations, 0);
+}
+
 static void test_nodomain(void)
 {
 	dt_no_domain = 1;
@@ -952,6 +1840,10 @@ int main(int argc, char **argv)
 		test_boot();
 	else if (!strcmp(t, "early"))
 		test_early();
+	else if (!strcmp(t, "limit"))
+		test_limit();
+	else if (!strcmp(t, "bootlimit"))
+		test_bootlimit();
 	else if (!strcmp(t, "nodomain"))
 		test_nodomain();
 	else if (!strcmp(t, "wrongdriver"))

@@ -39,6 +39,21 @@ typedef int32_t s32;
 #define clamp_t(t, v, lo, hi) ({ t _v = (v); t _lo = (lo); t _hi = (hi); _v < _lo ? _lo : _v > _hi ? _hi : _v; })
 #define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
 #define ERR_PTR(e) ((void *)(long)(e))
+#define U32_MAX 0xffffffffu
+#define noinline __attribute__((noinline))
+#define module_param_named(name, var, type, perm)
+static inline u64 div_u64(u64 a, u32 b) { return a / b; }
+static inline u64 div64_u64(u64 a, u64 b) { return a / b; }
+
+/* time: a simulated clock, moved by sleeps and by the work the CPUs do */
+#define HZ 250
+u64 ktime_get_mono_fast_ns(void);
+unsigned long mock_jiffies(void);
+#define jiffies mock_jiffies()
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+void mock_pass(void);
+#define barrier() mock_pass()
 
 extern int log_on;
 #define pr_info(fmt, ...) do { if (log_on) printf("  [kmsg] " pr_fmt(fmt), ##__VA_ARGS__); } while (0)
@@ -88,6 +103,15 @@ static inline int cpumask_last(const struct cpumask *m)
 #define cpumask_any(m) cpumask_first(m)
 #define for_each_cpu(cpu, m) for ((cpu) = cpumask_first(m); (cpu) < nr_cpu_ids; (cpu) = cpumask_next(cpu, m))
 #define for_each_possible_cpu(cpu) for_each_cpu(cpu, cpu_possible_mask)
+extern struct cpumask online_mask;
+#define cpu_online_mask (&online_mask)
+#define for_each_cpu_and(cpu, a, b) \
+	for ((cpu) = 0; (cpu) < nr_cpu_ids; (cpu)++) \
+		if (cpumask_test_cpu(cpu, a) && cpumask_test_cpu(cpu, b))
+int idle_cpu(int cpu);
+int raw_smp_processor_id(void);
+bool single_task_running(void);
+int smp_call_function_single(int cpu, void (*fn)(void *), void *info, int wait);
 
 /* notifiers, work */
 struct notifier_block {
@@ -104,6 +128,11 @@ struct work_struct { void (*fn)(struct work_struct *w); int pending; };
 #define INIT_WORK(w, f) do { (w)->fn = (f); (w)->pending = 0; } while (0)
 bool schedule_work(struct work_struct *w);
 bool cancel_work_sync(struct work_struct *w);
+struct delayed_work { struct work_struct work; unsigned long due; };
+#define DECLARE_DEFERRABLE_WORK(n, f) struct delayed_work n = { .work = { .fn = f } }
+struct workqueue_struct;
+extern struct workqueue_struct *system_freezable_power_efficient_wq;
+bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 long work_on_cpu(int cpu, long (*fn)(void *), void *arg);
 void synchronize_rcu(void);
 void usleep_range(unsigned long lo, unsigned long hi);

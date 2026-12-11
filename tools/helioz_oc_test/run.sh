@@ -43,7 +43,7 @@ build() {
 build -fsanitize=address,undefined -fno-sanitize-recover=undefined 2>/dev/null || build
 
 rc=0
-for scenario in runtime boot early nodomain wrongdriver badvolt; do
+for scenario in runtime boot early limit bootlimit nodomain wrongdriver badvolt; do
 	"${tmp}/test" "${scenario}" ${verbose} || rc=1
 done
 exit ${rc}

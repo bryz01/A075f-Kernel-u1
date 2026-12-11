@@ -13,8 +13,14 @@
  * Row 0 is the fastest operating point. This code rewrites the frequency of
  * row 0 in CSRAM, and on request raises its voltage, so that the firmware
  * finds the new values when row 0 is asked for. One row per domain is all
- * there is to it. Whether the firmware follows the row can only be seen on
- * the phone; "status" shows the CPU clock and the voltage rail for that.
+ * there is to it.
+ *
+ * The firmware has the last word: its heat and power control may run a
+ * domain slower than the row that is asked for, and nothing in the kernel
+ * shows that. So the clock is measured, with a timed loop on the CPUs. A
+ * frequency is taken only if the cores are seen to run at it, and while the
+ * firmware does not deliver it the stock row is put back: an overclock that
+ * exists in the table only costs the speed of the stock row.
  *
  * The phone keeps its stock mediatek-cpufreq-hw.ko (vendor_boot ramdisk).
  * This code is part of the kernel image and changes, in this order,
@@ -26,8 +32,10 @@
  * The Energy Model is left alone on purpose. The scheduler and the MediaTek
  * governor pick a row by capacity, from a table the firmware publishes
  * separately, so the top row is used in the same situations as before; it is
- * only faster. A power budget worked out from the Energy Model ends below
- * the new top frequency, so the top row is not used while one is in force.
+ * only faster. A frequency limit that used to allow the top row, such as a
+ * power budget worked out from the Energy Model, now ends below it and would
+ * leave the governor the row before, which is slower than the stock top row.
+ * While such a limit is in force the stock row is put back as well.
  *
  * Nothing is written until a frequency or a voltage is asked for.
  *
@@ -35,6 +43,7 @@
  *     little_khz, big_khz   frequency of the top row in kHz, 0 = stock
  *     little_uv, big_uv     lowest voltage of the top row in uV, 0 = leave
  *                           the voltage to the firmware
+ *     check                 N: keep a frequency without measuring the clock
  *     status                what is set and what the hardware reports
  *
  * The four values are also accepted on the kernel command line with the
@@ -50,7 +59,10 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
@@ -61,6 +73,9 @@
 #include <linux/pm_qos.h>
 #include <linux/rcupdate.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sched.h>
+#include <linux/sched/stat.h>
+#include <linux/smp.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
@@ -90,6 +105,41 @@
 #define OC_HOLD_TRIES		150
 
 #define STOCK_DRIVER		"mtk-cpufreq-hw"
+
+/* Measuring the clock, see oc_look(). */
+#define OC_SPIN_NS		100000	/* length of one timed run of the loop */
+#define OC_SPIN_PPM		1000000	/* cycles per pass in millionths, a first guess */
+#define OC_WARM			3	/* runs of that length before a timed one */
+#define OC_RUNS			8	/* timed runs of one look */
+#define OC_RUN_GAP_US		2000	/* from one run to the next */
+#define OC_LOOKS		4	/* looks that a verdict takes */
+#define OC_LOOK_AGE		(10 * HZ)	/* further apart they say nothing together */
+#define OC_WATCH		HZ	/* a top row in use is looked at this often */
+#define OC_TIMING_RETRY		(60 * HZ)	/* from one try to time the loop to the next */
+
+/* What a look has to show, in per cent. */
+#define OC_ASKED_PCT		97	/* of the frequency asked for: the firmware runs it */
+#define OC_GAIN_PCT		102	/* of the stock frequency: worth having */
+#define OC_STARVED_PCT		97	/* of the stock frequency, or the firmware holds back */
+
+/* A row that was taken out is tried again after so many seconds. */
+#define OC_RETRY_MIN		30
+#define OC_RETRY_MAX		480	/* doubled each time up to this */
+#define OC_CALM			(120 * HZ)	/* delivered this long: OC_RETRY_MIN again */
+
+/*
+ * What the firmware's heat control says, in the memory it shares with
+ * thermal_interface.ko (drivers/thermal/mediatek/thermal_interface.h). The
+ * values are read for "status" and for nothing else.
+ */
+#define THERM_TTJ		0x100	/* temperature it keeps the CPUs below */
+#define THERM_BUDGET		0x110	/* power it may let the CPUs use */
+#define THERM_LIMIT_FREQ	0x200	/* per cluster: the frequency it limits to, */
+#define THERM_CUR_FREQ		0x210	/* the frequency it runs, */
+#define THERM_MAX_TEMP		0x220	/* the hottest core, */
+#define THERM_LIMIT_OPP		0x260	/* and the row it limits to */
+#define THERM_MIN_SIZE		0x270
+#define THERM_UNSET		0x27bc86aa	/* what a value holds until it is set */
 
 /*
  * The clock a domain runs at, read the way MediaTek's debug driver does
@@ -142,8 +192,31 @@ struct oc_dom {
 	int error;			/* result of the last request */
 	struct freq_qos_request cap;	/* keeps the domain off row 0 */
 	bool pm_cap;			/* @cap is held for a suspend */
+	struct cpufreq_policy *policy;	/* while @attached, under oc_lock */
 	struct freq_qos_request *user_max;	/* scaling_max_freq of the policy */
 	struct work_struct follow;
+
+	/* The clock as measured, see oc_look(). */
+	unsigned int spin_ppm;		/* cycles per pass of the loop, in millionths */
+	bool timing_tried;
+	unsigned long timing_at;	/* when timing the loop was last tried */
+	struct freq_qos_request push;	/* takes the domain to a row for a look */
+	unsigned int seen[OC_LOOKS];	/* the clock on the top row, newest looks */
+	unsigned int nseen;
+	unsigned long seen_at;
+	unsigned int top_khz;		/* their mean, 0 until there are enough */
+	unsigned long top_at;
+
+	/* A top row that does not pay goes out for a while, see oc_watch(). */
+	bool paused;			/* the stock row is in, @want_khz waits */
+	unsigned int limit_khz;		/* the limit that is in the way, or 0: */
+	struct oc_dom *held;		/* the domain the firmware held back, */
+	unsigned int held_khz;		/* and at what */
+	unsigned int retry;		/* seconds between two tries */
+	unsigned long retry_at;
+	unsigned long since;		/* when the row was last put in */
+	unsigned int refused_khz;	/* a request that was not taken, and */
+	unsigned int refused_seen;	/* what the cores ran at or the limit */
 
 	/* For "status" only; any of them may be missing. */
 	void __iomem *pll;
@@ -175,7 +248,20 @@ static struct oc_dom oc_doms[] = {
  */
 static DEFINE_MUTEX(oc_lock);
 static int oc_state;		/* 0: booting, 1: ready, < 0: not available */
+static bool oc_suspending;	/* from the notice of a suspend to its end */
+static unsigned int oc_changes;	/* times a row 0 was set */
 static bool oc_readback_tried;
+static void __iomem *oc_therm;	/* the firmware's heat control, for "status" */
+
+/*
+ * A frequency stays in the top row only while the CPUs are measured to run
+ * at it. Off, a row is kept whatever the firmware makes of it.
+ */
+static bool oc_check = true;
+module_param_named(check, oc_check, bool, 0644);
+
+static void oc_watch(struct work_struct *work);
+static DECLARE_DEFERRABLE_WORK(oc_watch_work, oc_watch);
 
 static inline u32 lut_mhz(u32 raw)
 {
@@ -377,7 +463,7 @@ static int oc_discover(struct oc_dom *d, struct cpufreq_policy *policy)
 }
 
 /* Turn a request into the values for row 0, or say why it cannot be done. */
-static int oc_check(struct oc_dom *d, unsigned int *khz, unsigned int *uv)
+static int oc_valid(struct oc_dom *d, unsigned int *khz, unsigned int *uv)
 {
 	*khz -= *khz % 1000;		/* a row holds MHz */
 	if (!*khz)
@@ -407,6 +493,135 @@ static void oc_settle(struct oc_dom *d)
 	u32 us = clamp_t(u32, readl(d->base + REG_LATENCY), 1000, 10000) * 2;
 
 	usleep_range(us, us + 1000);
+}
+
+/* Wake the next CPU of the policy, so that its governor runs. */
+static void oc_poke(struct cpufreq_policy *policy, int *cpu)
+{
+	*cpu = cpumask_next(*cpu, policy->cpus);
+	if (*cpu >= nr_cpu_ids)
+		*cpu = cpumask_first(policy->cpus);
+	work_on_cpu(*cpu, oc_nop, NULL);
+	usleep_range(1000, 2000);
+}
+
+/*
+ * The clock of a domain is measured, not read from a register: a short loop
+ * is timed on one of its CPUs with interrupts off. What a pass of the loop
+ * costs in cycles is learnt on stock rows, where the frequency is known
+ * (oc_time_loop()). From then on the time the loop takes gives the frequency
+ * the cores really run at, whatever the firmware does to get there.
+ */
+struct oc_probe {
+	struct oc_dom *d;
+	unsigned long warm;	/* passes before the time is taken */
+	unsigned long passes;
+	u64 ns;
+	u32 row;		/* the row asked for from start to end, or U32_MAX */
+};
+
+/* What a look found. */
+struct oc_seen {
+	unsigned int runs;	/* runs that count */
+	unsigned long passes;	/* length of a run */
+	u64 ns_min;		/* the fastest run */
+	unsigned int khz;	/* the clock: mean of the runs, */
+	unsigned int khz_max;	/* and the fastest of them */
+};
+
+static noinline void oc_spin(unsigned long passes)
+{
+	while (passes--)
+		barrier();
+}
+
+static void oc_probe_fn(void *data)
+{
+	struct oc_probe *p = data;
+	u32 row = readl(p->d->base + REG_PERF_STATE);
+	u64 start;
+
+	oc_spin(p->warm);
+	start = ktime_get_mono_fast_ns();
+	oc_spin(p->passes);
+	p->ns = ktime_get_mono_fast_ns() - start;
+	p->row = readl(p->d->base + REG_PERF_STATE) == row ? row : U32_MAX;
+}
+
+/* Has @cpu work to do? Running this code is none. */
+static bool oc_cpu_busy(int cpu)
+{
+	if (cpu == raw_smp_processor_id())
+		return !single_task_running();
+
+	return !idle_cpu(cpu);
+}
+
+/* A CPU of the domain to measure on: one that is busy, if there is one. */
+static int oc_pick_cpu(struct oc_dom *d, bool busy_only)
+{
+	int cpu, any = -1;
+
+	for_each_cpu_and(cpu, &d->cpus, cpu_online_mask) {
+		if (oc_cpu_busy(cpu))
+			return cpu;
+		any = cpu;
+	}
+
+	return busy_only ? -1 : any;
+}
+
+/* The frequency of a row as the firmware has it. */
+static unsigned int oc_row_khz(struct oc_dom *d, u32 row)
+{
+	return lut_mhz(readl(d->base + REG_LUT + row * LUT_ROW_SIZE)) * 1000;
+}
+
+/*
+ * Look at the clock of a domain that is on @row: the loop is timed @runs
+ * times, a few milliseconds apart, because the firmware may move the clock
+ * in between. A run during which another row was asked for does not count.
+ *
+ * With @wake a CPU that is idle will do. It then runs the loop for a while
+ * before the time is taken, so that it is well past waking up. Without, only
+ * a CPU that is busy anyway is used.
+ *
+ * False if fewer than half of the runs count.
+ */
+static bool oc_look(struct oc_dom *d, u32 row, bool wake, unsigned int runs,
+		    struct oc_seen *s)
+{
+	unsigned int ppm = d->spin_ppm ?: OC_SPIN_PPM, khz, i;
+	struct oc_probe p = { .d = d };
+	u64 sum = 0;
+	int cpu;
+
+	memset(s, 0, sizeof(*s));
+	p.passes = clamp_t(u64, div_u64((u64)oc_row_khz(d, row) * OC_SPIN_NS, ppm),
+			   10000, 1000000);
+	p.warm = wake ? p.passes * OC_WARM : 0;
+	s->passes = p.passes;
+
+	for (i = 0; i < runs; i++) {
+		if (i)
+			usleep_range(OC_RUN_GAP_US, OC_RUN_GAP_US + 500);
+		cpu = oc_pick_cpu(d, !wake);
+		if (cpu < 0 || smp_call_function_single(cpu, oc_probe_fn, &p, 1))
+			continue;
+		if (p.row != row || !p.ns)
+			continue;
+
+		khz = div64_u64((u64)ppm * p.passes, p.ns);
+		sum += khz;
+		s->khz_max = max(s->khz_max, khz);
+		s->ns_min = s->runs ? min(s->ns_min, p.ns) : p.ns;
+		s->runs++;
+	}
+	if (!s->runs || s->runs * 2 < runs)
+		return false;
+	s->khz = div_u64(sum, s->runs);
+
+	return true;
 }
 
 /*
@@ -444,11 +659,7 @@ static int oc_hold(struct oc_dom *d, struct cpufreq_policy *policy)
 					    d->name);
 			return -EBUSY;
 		}
-		cpu = cpumask_next(cpu, policy->cpus);
-		if (cpu >= nr_cpu_ids)
-			cpu = cpumask_first(policy->cpus);
-		work_on_cpu(cpu, oc_nop, NULL);
-		usleep_range(1000, 2000);
+		oc_poke(policy, &cpu);
 	}
 	oc_settle(d);
 
@@ -463,9 +674,76 @@ static void oc_release(struct oc_dom *d, struct cpufreq_policy *policy)
 		refresh_frequency_limits(policy);
 }
 
+/* Take the domain to @row and see it arrive there; for oc_time_loop(). */
+static bool oc_goto(struct oc_dom *d, struct cpufreq_policy *policy, u32 row)
+{
+	unsigned int khz = policy->freq_table[row].frequency;
+	int i, cpu = -1;
+
+	freq_qos_update_request(&d->cap, khz);
+	freq_qos_update_request(&d->push, khz);
+	refresh_frequency_limits(policy);
+	if (policy->min != khz || policy->max != khz)
+		return false;
+
+	for (i = 0; readl(d->base + REG_PERF_STATE) != row && i < OC_HOLD_TRIES; i++)
+		oc_poke(policy, &cpu);
+	if (readl(d->base + REG_PERF_STATE) != row)
+		return false;
+	oc_settle(d);
+
+	return true;
+}
+
+/*
+ * Learn what a pass of the timing loop costs on the CPUs of the domain, in
+ * millionths of a cycle. The domain is taken to two stock rows in turn and
+ * the loop is timed on each. The two results have to agree. They do not if
+ * the firmware runs one of the rows at another frequency than its table
+ * says, which it does while it limits the domain; then nothing is learnt,
+ * and nothing is measured until a later try works.
+ *
+ * The caller holds policy->rwsem and oc_lock and has the domain off row 0
+ * with @cap in place, see oc_hold().
+ */
+static void oc_time_loop(struct oc_dom *d, struct cpufreq_policy *policy)
+{
+	u32 row = min_t(u32, 2, d->rows - 2);
+	unsigned int cost[2] = { 0, 0 };
+	bool first = !d->timing_tried;
+	struct oc_seen s;
+	int i;
+
+	d->timing_tried = true;
+	d->timing_at = jiffies;
+	if (d->rows < 3 ||
+	    freq_qos_add_request(&policy->constraints, &d->push, FREQ_QOS_MIN, 0) < 0)
+		return;
+
+	for (i = 0; i < 2; i++) {
+		if (!oc_goto(d, policy, row + i) ||
+		    !oc_look(d, row + i, true, OC_RUNS, &s))
+			break;
+		cost[i] = div64_u64((u64)oc_row_khz(d, row + i) * s.ns_min, s.passes);
+	}
+
+	freq_qos_remove_request(&d->push);
+	freq_qos_update_request(&d->cap, d->row1_khz);
+	refresh_frequency_limits(policy);
+
+	if (!cost[0] || !cost[1] ||
+	    (u64)(max(cost[0], cost[1]) - min(cost[0], cost[1])) * 50 > max(cost[0], cost[1])) {
+		if (first)
+			pr_info("%s: the clock cannot be measured yet (loop timed at %u and %u), trying again under load\n",
+				d->name, cost[0], cost[1]);
+		return;
+	}
+	d->spin_ppm = cost[0] / 2 + cost[1] / 2;
+}
+
 /*
  * Set row 0 to @khz and, if @uv is not 0, to at least @uv. The caller holds
- * policy->rwsem and oc_lock, and oc_check() has passed the values.
+ * policy->rwsem and oc_lock, and oc_valid() has passed the values.
  *
  * The domain is taken off row 0 first, so that the firmware is not using
  * the row while it changes and reads the new values when the row is asked
@@ -475,13 +753,14 @@ static void oc_release(struct oc_dom *d, struct cpufreq_policy *policy)
  * governor runs yet, so the second row is asked for here, and the core takes
  * the frequency and its limits from the table afterwards.
  */
-static int oc_apply(struct oc_dom *d, struct cpufreq_policy *policy,
-		    unsigned int khz, unsigned int uv, bool live)
+static int oc_set_row(struct oc_dom *d, struct cpufreq_policy *policy,
+		      unsigned int khz, unsigned int uv, bool live)
 {
 	struct freq_qos_request *user_max = policy->max_freq_req;
 	u32 mhz = khz == d->stock_khz ? 0 : khz / 1000, volt = uv / 10;
 	unsigned int old_khz = d->cur_khz;
 	u32 put_mhz, put_volt;
+	struct oc_dom *o;
 	int ret;
 
 	if (khz == old_khz && uv == d->cur_uv)
@@ -491,6 +770,10 @@ static int oc_apply(struct oc_dom *d, struct cpufreq_policy *policy,
 		ret = oc_hold(d, policy);
 		if (ret)
 			goto release;
+		/* The new frequency will be measured; that takes the loop timed. */
+		if (khz != old_khz && khz != d->stock_khz && !d->spin_ppm &&
+		    READ_ONCE(oc_check))
+			oc_time_loop(d, policy);
 	} else if (oc_on_top_row(d)) {
 		writel(1, d->base + REG_PERF_STATE);
 		oc_settle(d);
@@ -513,6 +796,14 @@ static int oc_apply(struct oc_dom *d, struct cpufreq_policy *policy,
 	WRITE_ONCE(d->park, OC_ACTIVE);
 	WRITE_ONCE(d->cur_khz, khz);
 	d->cur_uv = uv;
+	d->since = jiffies;
+	/* What was seen so far was seen with other rows. */
+	oc_changes++;
+	for_each_oc_dom(o)
+		o->nseen = 0;
+	if (mhz)
+		queue_delayed_work(system_freezable_power_efficient_wq,
+				   &oc_watch_work, OC_WATCH);
 
 	if (khz != old_khz) {
 		policy->freq_table[0].frequency = khz;
@@ -535,6 +826,118 @@ static int oc_apply(struct oc_dom *d, struct cpufreq_policy *policy,
 release:
 	if (live)
 		oc_release(d, policy);
+
+	return ret;
+}
+
+/*
+ * A frequency limit at or above the stock top frequency used to mean "the
+ * top row may be used". With a faster top row such a limit lies below the
+ * row, and what is left to the governor is the row before it, which is
+ * slower than the stock top row. Returns such a limit, or 0.
+ *
+ * Whoever sets the limit means the stock row; that is what the domain gets,
+ * see oc_apply() and oc_watch().
+ */
+static unsigned int oc_limit_between(struct oc_dom *d, struct cpufreq_policy *policy)
+{
+	unsigned int max = READ_ONCE(policy->max);
+
+	return max >= d->stock_khz && max < d->cur_khz ? max : 0;
+}
+
+/* The clock from which an overclocked top row is worth having. */
+static unsigned int oc_worth_khz(struct oc_dom *d)
+{
+	return min(d->stock_khz / 100 * OC_GAIN_PCT, d->cur_khz / 100 * OC_ASKED_PCT);
+}
+
+/*
+ * Take the domain to its top row for a moment and look at the clock there.
+ * False if that cannot be done: another limit keeps the row out, or what
+ * the loop costs is not known. The caller holds policy->rwsem and oc_lock.
+ */
+static bool oc_try_top(struct oc_dom *d, struct cpufreq_policy *policy, struct oc_seen *s)
+{
+	unsigned int khz = d->cur_khz;
+	bool seen = false;
+	int i, cpu = -1;
+
+	if (!d->spin_ppm || policy_is_inactive(policy))
+		return false;
+	if (freq_qos_add_request(&policy->constraints, &d->push, FREQ_QOS_MIN, khz) < 0)
+		return false;
+
+	refresh_frequency_limits(policy);
+	if (policy->min >= khz) {
+		for (i = 0; !oc_on_top_row(d) && i < OC_HOLD_TRIES; i++)
+			oc_poke(policy, &cpu);
+		if (oc_on_top_row(d)) {
+			oc_settle(d);
+			seen = oc_look(d, 0, true, OC_RUNS, s);
+		}
+	}
+
+	freq_qos_remove_request(&d->push);
+	refresh_frequency_limits(policy);
+
+	return seen;
+}
+
+/*
+ * Set row 0 and, with a governor running, look whether the cores get the
+ * new frequency. What the look has to show depends on who asks:
+ *   - user space names a frequency. The firmware must be able to run it, or
+ *     the request fails and the log says what the cores ran at instead;
+ *   - a row that comes back after a pause (@again) has to beat the stock row
+ *     at that moment, no more.
+ * If it does not, row 0 gets back what it held. The caller holds
+ * policy->rwsem and oc_lock, and oc_valid() has passed the values.
+ */
+static int oc_apply(struct oc_dom *d, struct cpufreq_policy *policy,
+		    unsigned int khz, unsigned int uv, bool live, bool again)
+{
+	unsigned int old_khz = d->cur_khz, old_uv = d->cur_uv, seen, limit;
+	struct oc_seen s;
+	int ret;
+
+	ret = oc_set_row(d, policy, khz, uv, live);
+	if (ret || !live || khz == old_khz || khz == d->stock_khz)
+		return ret;
+
+	limit = oc_limit_between(d, policy);
+	if (limit) {
+		seen = limit;
+		ret = -EAGAIN;
+	} else {
+		if (!READ_ONCE(oc_check) || !oc_try_top(d, policy, &s))
+			return 0;
+		seen = again ? s.khz : s.khz_max;
+		if (seen >= (again ? oc_worth_khz(d) : khz / 100 * OC_ASKED_PCT))
+			return 0;
+		ret = -EREMOTEIO;
+	}
+
+	/* If the old row cannot go back in now, oc_watch() deals with this one. */
+	if (oc_set_row(d, policy, old_khz, old_uv, true))
+		return 0;
+
+	if (again) {
+		/* For "status": what keeps the row out now. */
+		d->limit_khz = limit;
+		d->held = d;
+		d->held_khz = seen;
+	} else if (limit) {
+		d->refused_khz = khz;
+		d->refused_seen = limit;
+		pr_info("%s: %u kHz asked for while a limit of %u kHz is in force; top row back to %u kHz\n",
+			d->name, khz, limit, old_khz);
+	} else {
+		d->refused_khz = khz;
+		d->refused_seen = seen;
+		pr_info("%s: %u kHz asked for, the cores run at about %u kHz; top row back to %u kHz\n",
+			d->name, khz, seen, old_khz);
+	}
 
 	return ret;
 }
@@ -586,15 +989,20 @@ static int oc_request(struct oc_dom *d, bool is_uv, unsigned int val)
 	uv = is_uv ? val : d->want_uv;
 	if (!d->attached)
 		ret = d->error ?: -ENODEV;
+	else if (oc_suspending)
+		ret = -EBUSY;
 	else
 		ret = oc_discover(d, policy);
 	if (!ret)
-		ret = oc_check(d, &khz, &uv);
+		ret = oc_valid(d, &khz, &uv);
 	if (!ret)
-		ret = oc_apply(d, policy, khz, uv, true);
+		ret = oc_apply(d, policy, khz, uv, true, false);
 	if (!ret) {
 		d->want_khz = khz == d->stock_khz ? 0 : khz;
 		d->want_uv = uv;
+		d->paused = false;
+		d->limit_khz = 0;
+		d->retry = 0;
 	}
 	if (d->attached)
 		d->error = ret;
@@ -603,6 +1011,216 @@ static int oc_request(struct oc_dom *d, bool is_uv, unsigned int val)
 	cpufreq_cpu_put(policy);
 
 	return ret;
+}
+
+/* What the newest looks at a domain say, and what is done about it. */
+enum { OC_FINE, OC_UNTIMED, OC_NO_GAIN, OC_STARVED };
+enum { OC_TIME = 1, OC_PAUSE, OC_YIELD, OC_RESUME };
+
+/*
+ * Look at a domain that is busy on its top row, the stock one or ours, and
+ * say what the newest looks add up to.
+ */
+static int oc_judge(struct oc_dom *d)
+{
+	unsigned int i, sum = 0;
+	struct oc_seen s;
+
+	if (!oc_on_top_row(d) || oc_pick_cpu(d, true) < 0)
+		return OC_FINE;
+	if (!d->spin_ppm)
+		return OC_UNTIMED;
+	/* A change of the row may still be under way. */
+	oc_settle(d);
+	if (!oc_on_top_row(d) || !oc_look(d, 0, false, OC_RUNS, &s))
+		return OC_FINE;
+
+	if (d->nseen && time_after(jiffies, d->seen_at + OC_LOOK_AGE))
+		d->nseen = 0;
+	d->seen[d->nseen++ % OC_LOOKS] = s.khz;
+	d->seen_at = jiffies;
+	if (d->nseen < OC_LOOKS)
+		return OC_FINE;
+
+	for (i = 0; i < OC_LOOKS; i++)
+		sum += d->seen[i];
+	d->top_khz = sum / OC_LOOKS;
+	d->top_at = jiffies;
+
+	if (d->top_khz < d->stock_khz / 100 * OC_STARVED_PCT)
+		return OC_STARVED;
+	if (!d->set_mhz)
+		return OC_FINE;
+	if (d->top_khz < oc_worth_khz(d))
+		return OC_NO_GAIN;
+	if (time_after(jiffies, d->since + OC_CALM))
+		d->retry = 0;
+
+	return OC_FINE;
+}
+
+/* The limit of user space that sits on the stock top frequency goes up. */
+static void oc_follow(struct oc_dom *d, struct cpufreq_policy *policy)
+{
+	struct freq_qos_request *req = policy->max_freq_req;
+
+	if (req && freq_qos_request_active(req) && d->cur_khz > d->stock_khz &&
+	    req->pnode.prio == d->stock_khz)
+		freq_qos_update_request(req, d->cur_khz);
+}
+
+/*
+ * Do what oc_watch() found necessary: time the loop, take our row out
+ * because the firmware holds @held back (OC_PAUSE) or a limit lies between
+ * the stock frequency and ours (OC_YIELD), or put it in again. Not if
+ * somebody else has set a row since oc_watch() looked: @changes is
+ * oc_changes as it was then, and as this leaves it.
+ */
+static void oc_turn(struct oc_dom *d, int what, struct oc_dom *held, unsigned int *changes)
+{
+	struct cpufreq_policy *policy = oc_policy_get(d);
+	unsigned int khz, uv, limit;
+	int ret;
+
+	if (!policy)
+		return;
+
+	down_write(&policy->rwsem);
+	mutex_lock(&oc_lock);
+	if (!d->attached || oc_suspending || *changes != oc_changes ||
+	    oc_discover(d, policy))
+		goto unlock;
+
+	switch (what) {
+	case OC_TIME:
+		d->timing_tried = true;
+		d->timing_at = jiffies;
+		if (!d->spin_ppm && !oc_hold(d, policy))
+			oc_time_loop(d, policy);
+		oc_release(d, policy);
+		break;
+	case OC_PAUSE:
+		if (d->paused || !d->set_mhz ||
+		    oc_set_row(d, policy, d->stock_khz, 0, true))
+			break;
+		d->paused = true;
+		d->limit_khz = 0;
+		d->held = held;
+		d->held_khz = held->top_khz;
+		d->retry = clamp_t(unsigned int, d->retry * 2, OC_RETRY_MIN, OC_RETRY_MAX);
+		d->retry_at = jiffies + d->retry * HZ;
+		if (held->top_khz < held->stock_khz / 100 * OC_STARVED_PCT)
+			pr_info("%s: stock row for %u s: the firmware runs %s at about %u kHz, its stock top row is %u kHz\n",
+				d->name, d->retry, held->name, held->top_khz, held->stock_khz);
+		else
+			pr_info("%s: stock row for %u s: of %u kHz the cores get about %u kHz, the stock row gives %u kHz\n",
+				d->name, d->retry, d->want_khz, held->top_khz, d->stock_khz);
+		break;
+	case OC_YIELD:
+		if (d->paused || !d->set_mhz)
+			break;
+		/* What user space wrote a moment ago may not have gone up yet. */
+		oc_follow(d, policy);
+		refresh_frequency_limits(policy);
+		limit = oc_limit_between(d, policy);
+		if (!limit || oc_set_row(d, policy, d->stock_khz, 0, true))
+			break;
+		d->paused = true;
+		d->limit_khz = limit;
+		d->retry = clamp_t(unsigned int, d->retry * 2, OC_RETRY_MIN, OC_RETRY_MAX);
+		d->retry_at = jiffies + d->retry * HZ;
+		pr_info("%s: stock row for %u s: a limit of %u kHz is in force, it lets the stock top row through and not %u kHz\n",
+			d->name, d->retry, limit, d->want_khz);
+		break;
+	case OC_RESUME:
+		if (!d->paused)
+			break;
+		khz = d->want_khz;
+		uv = d->want_uv;
+		ret = oc_valid(d, &khz, &uv);
+		if (!ret)
+			ret = oc_apply(d, policy, khz, uv, true, true);
+		if (!ret) {
+			d->paused = false;
+			d->limit_khz = 0;
+			pr_info("%s: top row at %u kHz again\n", d->name, khz);
+			break;
+		}
+		d->retry = clamp_t(unsigned int, d->retry * 2, OC_RETRY_MIN, OC_RETRY_MAX);
+		d->retry_at = jiffies + d->retry * HZ;
+		break;
+	}
+
+	*changes = oc_changes;
+
+unlock:
+	mutex_unlock(&oc_lock);
+	up_write(&policy->rwsem);
+	cpufreq_cpu_put(policy);
+}
+
+/*
+ * Runs once a second while a frequency is set, and stops by itself.
+ *
+ * The firmware limits a domain when the chip gets too hot or draws too much,
+ * and cpufreq does not see it: the row that is asked for stays the top one.
+ * So every domain that is busy on its top row is measured. Two findings take
+ * an overclocked row out, to be tried again later:
+ *   - it runs no faster than the stock row would: that one row goes;
+ *   - a domain runs below its stock frequency: every overclocked row goes.
+ *     The heat is shared, and a top row that the firmware does not let the
+ *     cores use costs speed: the next row is slower than the stock top row.
+ * A third one needs no measuring: a frequency limit that allows the stock
+ * top row and not ours, see oc_limit_between().
+ */
+static void oc_watch(struct work_struct *work)
+{
+	bool check = READ_ONCE(oc_check), any = false, asleep;
+	int verdict[ARRAY_SIZE(oc_doms)], what;
+	struct oc_dom *d, *starved = NULL;
+	unsigned int changes;
+
+	mutex_lock(&oc_lock);
+	asleep = oc_suspending;
+	changes = oc_changes;
+	for_each_oc_dom(d)
+		any |= d->attached && (d->set_mhz || d->paused);
+	for_each_oc_dom(d) {
+		verdict[d - oc_doms] = OC_FINE;
+		if (any && check && !asleep && d->attached)
+			verdict[d - oc_doms] = oc_judge(d);
+		if (verdict[d - oc_doms] == OC_STARVED && !starved)
+			starved = d;
+	}
+	mutex_unlock(&oc_lock);
+	if (!any)
+		return;
+
+	for_each_oc_dom(d) {
+		what = 0;
+		mutex_lock(&oc_lock);
+		if (!d->attached) {
+			/* nothing to do */
+		} else if (d->paused) {
+			if ((!check && !d->limit_khz) ||
+			    (!starved && time_after_eq(jiffies, d->retry_at)))
+				what = OC_RESUME;
+		} else if (check && d->set_mhz &&
+			   (starved || verdict[d - oc_doms] == OC_NO_GAIN)) {
+			what = OC_PAUSE;
+		} else if (d->set_mhz && oc_limit_between(d, d->policy)) {
+			what = OC_YIELD;
+		}
+		if (!what && verdict[d - oc_doms] == OC_UNTIMED &&
+		    (!d->timing_tried || time_after(jiffies, d->timing_at + OC_TIMING_RETRY)))
+			what = OC_TIME;
+		mutex_unlock(&oc_lock);
+
+		if (what)
+			oc_turn(d, what, starved ?: d, &changes);
+	}
+
+	queue_delayed_work(system_freezable_power_efficient_wq, &oc_watch_work, OC_WATCH);
 }
 
 /*
@@ -616,7 +1234,6 @@ static void oc_follow_work(struct work_struct *work)
 {
 	struct oc_dom *d = container_of(work, struct oc_dom, follow);
 	struct cpufreq_policy *policy = oc_policy_get(d);
-	struct freq_qos_request *req;
 
 	if (!policy)
 		return;
@@ -624,9 +1241,8 @@ static void oc_follow_work(struct work_struct *work)
 	/* Whoever wrote the value holds policy->rwsem until it is in. */
 	down_write(&policy->rwsem);
 	mutex_lock(&oc_lock);
-	req = d->user_max;
-	if (req && d->cur_khz > d->stock_khz && req->pnode.prio == d->stock_khz)
-		freq_qos_update_request(req, d->cur_khz);
+	if (d->user_max)
+		oc_follow(d, policy);
 	mutex_unlock(&oc_lock);
 	up_write(&policy->rwsem);
 	cpufreq_cpu_put(policy);
@@ -673,10 +1289,13 @@ static int oc_policy_notify(struct notifier_block *nb, unsigned long event, void
 		mutex_lock(&oc_lock);
 		if (event == CPUFREQ_REMOVE_POLICY) {
 			d->attached = false;
+			d->policy = NULL;
 			d->pm_cap = false;
 			WRITE_ONCE(d->user_max, NULL);
 			if (freq_qos_request_active(&d->cap))
 				freq_qos_remove_request(&d->cap);
+			if (freq_qos_request_active(&d->push))
+				freq_qos_remove_request(&d->push);
 			mutex_unlock(&oc_lock);
 			/* The limits are freed as soon as this returns. */
 			cancel_work_sync(&d->follow);
@@ -689,23 +1308,30 @@ static int oc_policy_notify(struct notifier_block *nb, unsigned long event, void
 				d->name, ret);
 		} else {
 			d->attached = true;
+			d->policy = policy;
 			WRITE_ONCE(d->user_max, policy->max_freq_req);
 		}
 
 		if (!ret && (d->want_khz || d->want_uv)) {
 			khz = d->want_khz;
 			uv = d->want_uv;
-			ret = oc_check(d, &khz, &uv);
+			ret = oc_valid(d, &khz, &uv);
 			if (!ret)
-				ret = oc_apply(d, policy, khz, uv, false);
+				ret = oc_apply(d, policy, khz, uv, false, false);
 			if (ret) {
 				pr_err("%s: cannot start with %u kHz / %u uV (%d), staying at stock\n",
 				       d->name, d->want_khz, d->want_uv, ret);
 				d->want_khz = 0;
 				d->want_uv = 0;
 			}
+			d->paused = false;
+			d->limit_khz = 0;
 		}
 		d->error = ret;
+		/* A row that outlived the last policy is watched again. */
+		if (d->attached && d->set_mhz)
+			queue_delayed_work(system_freezable_power_efficient_wq,
+					   &oc_watch_work, OC_WATCH);
 		mutex_unlock(&oc_lock);
 		return NOTIFY_OK;
 	}
@@ -732,6 +1358,13 @@ static int oc_pm_notify(struct notifier_block *nb, unsigned long event, void *un
 
 	if (event != PM_SUSPEND_PREPARE && event != PM_POST_SUSPEND)
 		return NOTIFY_DONE;
+
+	/* No request is taken and no row is looked at or changed meanwhile. */
+	mutex_lock(&oc_lock);
+	oc_suspending = event == PM_SUSPEND_PREPARE;
+	for_each_oc_dom(d)
+		d->nseen = 0;
+	mutex_unlock(&oc_lock);
 
 	for_each_oc_dom(d) {
 		if (!(READ_ONCE(d->set_mhz) | READ_ONCE(d->set_volt)) && !d->pm_cap)
@@ -770,9 +1403,10 @@ static struct notifier_block oc_pm_nb = {
 };
 
 /*
- * "status" reports what the hardware does: the clock of a domain and the
- * voltage of its rail. Both are found through the node of MediaTek's debug
- * driver (cpufreq_v1), which reads the same registers and regulators.
+ * "status" also reports what the registers say: the PLL of a domain and the
+ * voltage of its rail, found through the node of MediaTek's debug driver
+ * (cpufreq_v1), which reads the same registers and regulators, and what the
+ * heat control of the firmware reports.
  */
 static void oc_readback_setup(void)
 {
@@ -785,6 +1419,12 @@ static void oc_readback_setup(void)
 	if (oc_readback_tried)
 		return;
 	oc_readback_tried = true;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,therm_intf");
+	if (np && !of_address_to_resource(np, 0, &res) &&
+	    resource_size(&res) >= THERM_MIN_SIZE)
+		oc_therm = ioremap(res.start, resource_size(&res));
+	of_node_put(np);
 
 	hvfs = of_find_compatible_node(NULL, NULL, "mediatek,cpufreq-hybrid");
 	if (!hvfs)
@@ -819,20 +1459,30 @@ static void oc_readback_setup(void)
 	of_node_put(hvfs);
 }
 
-static unsigned int oc_clock_khz(struct oc_dom *d)
+/* A value of the firmware's heat control; -1 until the firmware has set it. */
+static int oc_therm_val(unsigned int offset)
 {
-	u32 con, div, den, num;
+	u32 val = readl(oc_therm + offset);
+
+	return val == THERM_UNSET ? -1 : (int)val;
+}
+
+/* What the PLL of the domain is set to, and the two registers that say so. */
+static unsigned int oc_pll_khz(struct oc_dom *d, u32 *con, u32 *cfg)
+{
+	u32 div, den, num;
 	u64 khz;
 
 	if (!d->pll || !d->clk_div)
 		return 0;
 
-	con = readl(d->pll);
-	khz = ((u64)FIELD_GET(PLL_PCW, con) * 26000) >> 14;
-	khz >>= min_t(u32, FIELD_GET(PLL_POSDIV, con), 4);
+	*con = readl(d->pll);
+	*cfg = readl(d->clk_div);
+	khz = ((u64)FIELD_GET(PLL_PCW, *con) * 26000) >> 14;
+	khz >>= min_t(u32, FIELD_GET(PLL_POSDIV, *con), 4);
 
 	/* 8, 16 and 24 pass the clock on; above each, steps of 1/4, 1/5, 1/6 go. */
-	div = FIELD_GET(CLK_DIV, readl(d->clk_div));
+	div = FIELD_GET(CLK_DIV, *cfg);
 	den = 3 + (div >> 3);
 	num = div & 7;
 	if (div >= 8 && num && num < den)
@@ -863,9 +1513,11 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 {
 	struct cpufreq_policy *policy;
 	unsigned int row, khz;
+	struct oc_seen seen;
 	struct oc_dom *d;
+	unsigned long left;
 	int n = 0, uv;
-	u32 raw;
+	u32 raw, con, cfg, at;
 
 	mutex_lock(&oc_lock);
 	oc_readback_setup();
@@ -909,6 +1561,15 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 			n += scnprintf(buf + n, PAGE_SIZE - n,
 				       "  top row set to: %u kHz, voltage left to the firmware\n",
 				       d->cur_khz);
+		left = time_after(d->retry_at, jiffies) ? (d->retry_at - jiffies) / HZ : 0;
+		if (d->paused && d->limit_khz)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  stock row for now, %u kHz waits: a limit of %u kHz is in force; next try in %lu s\n",
+				       d->want_khz, d->limit_khz, left);
+		else if (d->paused)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  stock row for now, %u kHz waits: the firmware held %s at about %u kHz; next try in %lu s\n",
+				       d->want_khz, (d->held ?: d)->name, d->held_khz, left);
 
 		raw = readl(d->base + REG_LUT);
 		n += scnprintf(buf + n, PAGE_SIZE - n,
@@ -920,15 +1581,36 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 			n += scnprintf(buf + n, PAGE_SIZE - n,
 				       "  note: row 0 holds the firmware's values; ours are written when the row is next used\n");
 
-		n += scnprintf(buf + n, PAGE_SIZE - n, "  now: row %u asked for",
-			       readl(d->base + REG_PERF_STATE));
-		khz = oc_clock_khz(d);
+		/* The clock as the cores run it, then as the registers have it. */
+		at = readl(d->base + REG_PERF_STATE);
+		n += scnprintf(buf + n, PAGE_SIZE - n, "  now: row %u asked for", at);
+		if (d->spin_ppm && at < d->rows && oc_look(d, at, true, 3, &seen))
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       ", cores measured at about %u kHz", seen.khz);
+		khz = oc_pll_khz(d, &con, &cfg);
 		if (khz)
-			n += scnprintf(buf + n, PAGE_SIZE - n, ", cpu clock %u kHz", khz);
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       ", pll %u kHz (0x%08x 0x%08x)", khz, con, cfg);
 		uv = oc_rail_uv(d);
 		if (uv)
 			n += scnprintf(buf + n, PAGE_SIZE - n, ", %s %d uV", d->rail, uv);
 		n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
+		if (d->top_khz)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  top row under load: about %u kHz, %lu s ago\n",
+				       d->top_khz, (jiffies - d->top_at) / HZ);
+		if (d->timing_tried && !d->spin_ppm)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  note: the clock cannot be measured yet, the firmware did not run two stock rows as its table says\n");
+
+		if (oc_therm)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  firmware heat control: limit %d, running %d, row limit %d, hottest core %d; target %d, power budget %d\n",
+				       oc_therm_val(THERM_LIMIT_FREQ + 4 * d->index),
+				       oc_therm_val(THERM_CUR_FREQ + 4 * d->index),
+				       oc_therm_val(THERM_LIMIT_OPP + 4 * d->index),
+				       oc_therm_val(THERM_MAX_TEMP + 4 * d->index),
+				       oc_therm_val(THERM_TTJ), oc_therm_val(THERM_BUDGET));
 
 		policy = oc_policy_get(d);
 		if (policy) {
@@ -947,6 +1629,14 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 		n += scnprintf(buf + n, PAGE_SIZE - n,
 			       "  last request: %d; firmware values replaced: frequency %u times, voltage %u times\n",
 			       d->error, d->freq_rewrites, d->volt_rewrites);
+		if (d->error == -EREMOTEIO)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  not taken: %u kHz, the cores ran at about %u kHz\n",
+				       d->refused_khz, d->refused_seen);
+		else if (d->error == -EAGAIN)
+			n += scnprintf(buf + n, PAGE_SIZE - n,
+				       "  not taken: %u kHz, a limit of %u kHz was in force\n",
+				       d->refused_khz, d->refused_seen);
 
 		n += scnprintf(buf + n, PAGE_SIZE - n, "  table kHz/uV:");
 		for (row = 0; row < d->rows; row++) {
