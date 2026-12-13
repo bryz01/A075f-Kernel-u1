@@ -153,6 +153,12 @@ config HELIOZ_CPU_OC
 	  /sys/module/helioz_cpu_oc/parameters/, the kernel command line
 	  ("helioz_cpu_oc.big_khz=...") or the boot values below.
 
+	  The firmware may run a domain slower than the row that is asked
+	  for, and cpufreq does not show that. The clock is therefore
+	  measured on the CPUs: a frequency the cores do not reach is not
+	  taken, and a row that the firmware does not deliver is replaced
+	  by the stock row until it does (parameter "check").
+
 	  A frequency above the stock one is outside what the SoC was
 	  qualified for: the system may hang or reset, it runs hotter, and
 	  a raised voltage wears the SoC out faster. Written for the MT6789.
@@ -200,7 +206,7 @@ config HELIOZ_CPU_OC_BIG_BOOT_KHZ
 
 config HELIOZ_CPU_OC_MAX_BOOST_UV
 	int "Highest voltage accepted, above the stock voltage (uV)"
-	range 0 300000
+	range 0 500000
 	default 100000
 	help
 	  The voltage of the top row can be raised by at most this much

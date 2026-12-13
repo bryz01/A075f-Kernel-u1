@@ -27,6 +27,8 @@
 #include <linux/printk.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_domain.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #if IS_ENABLED(CONFIG_MTK_DEVINFO)
 #include <linux/nvmem-consumer.h>
 #endif
@@ -93,6 +95,15 @@ static int __gpufreq_switch_clksrc(enum gpufreq_clk_src clksrc);
 static unsigned int __gpufreq_calculate_pcw(unsigned int freq, enum gpufreq_posdiv posdiv_power);
 static unsigned int __gpufreq_settle_time_vgpu(unsigned int mode, int deltaV);
 static unsigned int __gpufreq_settle_time_vsram(unsigned int mode, int deltaV);
+static bool __gpufreq_volt_step_valid(unsigned int vgpu_old, unsigned int vgpu_new,
+	unsigned int vsram_old, unsigned int vsram_new);
+static int __gpufreq_volt_walk_gpu(unsigned int target_volt, unsigned int target_vsram);
+/* overclock function */
+static void __gpufreq_recalc_working_volt_locked(unsigned int apply_aging, int uv_steps);
+static bool __gpufreq_freq_valid(unsigned int freq);
+static int __gpufreq_oc_retarget_locked(void);
+static void __gpufreq_oc_drop_locked(unsigned int freq);
+static void __gpufreq_oc_account(void);
 /* get function */
 static unsigned int __gpufreq_get_fmeter_fgpu(void);
 static unsigned int __gpufreq_get_real_fgpu(void);
@@ -185,13 +196,38 @@ static unsigned int g_mcl50_load;
 static enum gpufreq_dvfs_state g_dvfs_state;
 static DEFINE_MUTEX(gpufreq_lock);
 
+/*
+ * Run-time tunables (module parameters, see README.md):
+ *   volt_offset_steps   every row, in steps of the PMIC
+ *   oc_khz, oc_uv       frequency and voltage of the top row (row 0) only
+ * None of them takes VGPU above GPUFREQ_OC_MAX_VOLT.
+ */
 #define GPUFREQ_UV_MIN_STEPS    (-20)   /* -125.00 mV (-20 * 6.25 mV PMIC step) */
-#define GPUFREQ_UV_MAX_STEPS    (0)     /* 0 mV (stock, no overvolt) */
+#define GPUFREQ_UV_MAX_STEPS    (32)    /* +200.00 mV (32 * 6.25 mV PMIC step) */
 #define GPUFREQ_UV_MIN_VOLT     (VSRAM_FIXED_VOLT - MAX_BUCK_DIFF) /* 550.00 mV */
+#define GPUFREQ_OC_MAX_FREQ     (2000000)       /* KHz */
+#define GPUFREQ_OC_FREQ_STEP    (1000)          /* KHz */
+#define GPUFREQ_OC_SIGNOFF_VOLT (90000)         /* mV x 100, row 0 of g_default_gpu */
+#define GPUFREQ_OC_MAX_VOLT     (GPUFREQ_OC_SIGNOFF_VOLT + 20000) /* 1100.00 mV */
+#define GPUFREQ_OC_WALK_MAX     (8)             /* steps of MAX_BUCK_DIFF, 4 span the PMIC */
+#define GPUFREQ_OC_REFUSED      (-ERANGE)       /* the PLL kept the frequency it had */
+#define MFGPLL_PCW_MASK         (0x3FFFFF)
 
 static unsigned int *g_gpu_base_volt;
 static int g_gpu_uv_steps;
 static bool g_gpu_uv_ready;
+static unsigned int g_gpu_base_freq;    /* top row as the table has it, KHz */
+static unsigned int g_gpu_oc_khz;       /* top row as asked for, 0: as the table has it */
+static unsigned int g_gpu_oc_volt;      /* its voltage as asked for, mV x 100, 0: its own */
+static unsigned int g_gpu_oc_refused;   /* frequency that the PLL did not take, KHz */
+static bool g_gpu_off_row;              /* a fixed Freq and Volt took the GPU off its row */
+/* how long the GPU was on, and on the top row, since the tunables changed */
+static ktime_t g_gpu_oc_stamp;
+static s64 g_gpu_oc_on_ns;
+static s64 g_gpu_oc_top_ns;
+static unsigned int g_gpu_oc_top_count;
+static bool g_gpu_oc_was_on;
+static bool g_gpu_oc_was_top;
 
 static struct gpufreq_platform_fp platform_ap_fp = {
 	.bringup = __gpufreq_bringup,
@@ -756,6 +792,8 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
 		__gpufreq_footprint_power_step(GPUFREQ_POWER_STEP_09);
 	}
 
+	__gpufreq_oc_account();
+
 	/* return power count if successfully control power */
 	ret = g_gpu.power_count;
 
@@ -813,6 +851,18 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
 			(target_oppidx*-1) % opp_num : target_oppidx % opp_num;
 	}
 
+	/* the springboard counts on the rows: back on one after a fixed Freq and Volt */
+	if (unlikely(g_gpu_off_row)) {
+		ret = __gpufreq_oc_retarget_locked();
+		if (ret == GPUFREQ_OC_REFUSED) {
+			/* that row was the overclocked one: as the table has it, then */
+			__gpufreq_oc_drop_locked(g_gpu_oc_khz);
+			ret = __gpufreq_oc_retarget_locked();
+		}
+		if (unlikely(ret))
+			goto done_unlock;
+	}
+
 	cur_oppidx = g_gpu.cur_oppidx;
 	cur_freq = g_gpu.cur_freq;
 	cur_volt = g_gpu.cur_volt;
@@ -842,6 +892,20 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
 			sb_idx = target_oppidx > sb_table[cur_oppidx].up ?
 				target_oppidx : sb_table[cur_oppidx].up;
 
+			/*
+			 * No row in reach: the top row was raised by more than
+			 * MAX_BUCK_DIFF, or it is so with rows that the aging
+			 * margin put out of order.
+			 */
+			if (unlikely(sb_idx == cur_oppidx ||
+				!__gpufreq_volt_step_valid(cur_volt, opp_table[sb_idx].volt,
+					cur_vsram, opp_table[sb_idx].vsram))) {
+				ret = __gpufreq_volt_walk_gpu(target_volt, target_vsram);
+				if (unlikely(ret))
+					goto done_unlock;
+				break;
+			}
+
 			ret = __gpufreq_volt_scale_gpu(
 				cur_volt, opp_table[sb_idx].volt,
 				cur_vsram, opp_table[sb_idx].vsram);
@@ -861,6 +925,13 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
 		if (unlikely(ret)) {
 			GPUFREQ_LOGE("fail to scale Fgpu: (%d->%d)",
 				cur_freq, target_freq);
+			if (ret == GPUFREQ_OC_REFUSED) {
+				__gpufreq_oc_drop_locked(target_freq);
+				/* the GPU stays on its row: take back the voltage of the other */
+				__gpufreq_volt_walk_gpu(
+					opp_table[g_gpu.cur_oppidx].volt,
+					opp_table[g_gpu.cur_oppidx].vsram);
+			}
 			goto done_unlock;
 		}
 	} else {
@@ -869,12 +940,28 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
 		if (unlikely(ret)) {
 			GPUFREQ_LOGE("fail to scale Fgpu: (%d->%d)",
 				cur_freq, target_freq);
+			if (ret == GPUFREQ_OC_REFUSED)
+				__gpufreq_oc_drop_locked(target_freq);
 			goto done_unlock;
 		}
 		/* voltage scaling */
 		while (target_volt != cur_volt) {
 			sb_idx = target_oppidx < sb_table[cur_oppidx].down ?
 				target_oppidx : sb_table[cur_oppidx].down;
+
+			/*
+			 * No row in reach: the top row was raised by more than
+			 * MAX_BUCK_DIFF, or it is so with rows that the aging
+			 * margin put out of order.
+			 */
+			if (unlikely(sb_idx == cur_oppidx ||
+				!__gpufreq_volt_step_valid(cur_volt, opp_table[sb_idx].volt,
+					cur_vsram, opp_table[sb_idx].vsram))) {
+				ret = __gpufreq_volt_walk_gpu(target_volt, target_vsram);
+				if (unlikely(ret))
+					goto done_unlock;
+				break;
+			}
 
 			ret = __gpufreq_volt_scale_gpu(
 				cur_volt, opp_table[sb_idx].volt,
@@ -903,6 +990,7 @@ int __gpufreq_generic_commit_gpu(int target_oppidx, enum gpufreq_dvfs_state key)
 	g_gpu.cur_oppidx = target_oppidx;
 #endif /* GPUFREQ_HISTORY_ENABLE */
 	__gpufreq_footprint_oppidx(target_oppidx);
+	__gpufreq_oc_account();
 
 done_unlock:
 	mutex_unlock(&gpufreq_lock);
@@ -983,10 +1071,14 @@ int __gpufreq_fix_custom_freq_volt_gpu(unsigned int freq, unsigned int volt)
 		g_dvfs_state &= ~DVFS_DEBUG_KEEP;
 		mutex_unlock(&gpufreq_lock);
 		ret = GPUFREQ_SUCCESS;
-	} else if (freq > POSDIV_2_MAX_FREQ || freq < POSDIV_8_MIN_FREQ) {
+	} else if (freq > POSDIV_2_MAX_FREQ || freq < POSDIV_8_MIN_FREQ ||
+		!__gpufreq_freq_valid(freq)) {
+		/* also a Freq that CON1 cannot be set to exactly: that was a BUG_ON() */
 		GPUFREQ_LOGE("invalid fixed freq: %d\n", freq);
 		ret = GPUFREQ_EINVAL;
-	} else if (volt > VGPU_MAX_VOLT || volt < VGPU_MIN_VOLT) {
+	} else if (volt > GPUFREQ_OC_MAX_VOLT || volt < GPUFREQ_UV_MIN_VOLT ||
+		volt % PMIC_STEP) {
+		/* the range of the tunables, and the steps of the PMIC for the same reason */
 		GPUFREQ_LOGE("invalid fixed volt: %d\n", volt);
 		ret = GPUFREQ_EINVAL;
 	} else {
@@ -1236,8 +1328,7 @@ static int __gpufreq_custom_commit_gpu(unsigned int target_freq,
 	unsigned int target_volt, enum gpufreq_dvfs_state key)
 {
 	unsigned int cur_freq = 0, cur_volt = 0;
-	unsigned int cur_vsram = 0, target_vsram = 0;
-	unsigned int sb_volt = 0, sb_vsram = 0;
+	unsigned int target_vsram = 0;
 	int ret = GPUFREQ_SUCCESS;
 
 	GPUFREQ_TRACE_START("target_freq=%d, target_volt=%d, key=%d",
@@ -1254,44 +1345,30 @@ static int __gpufreq_custom_commit_gpu(unsigned int target_freq,
 
 	cur_freq = g_gpu.cur_freq;
 	cur_volt = g_gpu.cur_volt;
-	cur_vsram = g_gpu.cur_vsram;
 
 	target_vsram = __gpufreq_get_vsram_by_vgpu(target_volt);
 
 	GPUFREQ_LOGD("begin to custom commit freq: (%d->%d), volt: (%d->%d)",
 		cur_freq, target_freq, cur_volt, target_volt);
 
+	/* from here the GPU is not on a row of the OPP table */
+	g_gpu_off_row = true;
+
+	/*
+	 * The voltage goes in steps of MAX_BUCK_DIFF whichever way it has to
+	 * go: a Volt that went the other way than Freq used to send it off
+	 * until the PMIC had no more to give.
+	 */
 	if (target_freq == cur_freq) {
 		/* voltage scaling */
-		ret = __gpufreq_volt_scale_gpu(
-			cur_volt, target_volt, cur_vsram, target_vsram);
-		if (unlikely(ret)) {
-			GPUFREQ_LOGE("fail to scale Vgpu: (%d->%d), Vsram_gpu: (%d->%d)",
-				cur_volt, target_volt, cur_vsram, target_vsram);
+		ret = __gpufreq_volt_walk_gpu(target_volt, target_vsram);
+		if (unlikely(ret))
 			goto done_unlock;
-		}
 	} else if (target_freq > cur_freq) {
 		/* voltage scaling */
-		while (target_volt != cur_volt) {
-			if ((target_vsram - cur_volt) > MAX_BUCK_DIFF) {
-				sb_volt = cur_volt + MAX_BUCK_DIFF;
-				sb_vsram = __gpufreq_get_vsram_by_vgpu(sb_volt);
-			} else {
-				sb_volt = target_volt;
-				sb_vsram = target_vsram;
-			}
-
-			ret = __gpufreq_volt_scale_gpu(
-				cur_volt, sb_volt, cur_vsram, sb_vsram);
-			if (unlikely(ret)) {
-				GPUFREQ_LOGE("fail to scale Vgpu: (%d->%d), Vsram_gpu: (%d->%d)",
-					cur_volt, sb_volt, cur_vsram, sb_vsram);
-				goto done_unlock;
-			}
-
-			cur_volt = sb_volt;
-			cur_vsram = sb_vsram;
-		}
+		ret = __gpufreq_volt_walk_gpu(target_volt, target_vsram);
+		if (unlikely(ret))
+			goto done_unlock;
 		/* frequency scaling */
 		ret = __gpufreq_freq_scale_gpu(cur_freq, target_freq);
 		if (unlikely(ret)) {
@@ -1308,26 +1385,9 @@ static int __gpufreq_custom_commit_gpu(unsigned int target_freq,
 			goto done_unlock;
 		}
 		/* voltage scaling */
-		while (target_volt != cur_volt) {
-			if ((cur_vsram - target_volt) > MAX_BUCK_DIFF) {
-				sb_volt = cur_volt - MAX_BUCK_DIFF;
-				sb_vsram = __gpufreq_get_vsram_by_vgpu(sb_volt);
-			} else {
-				sb_volt = target_volt;
-				sb_vsram = target_vsram;
-			}
-
-			ret = __gpufreq_volt_scale_gpu(
-				cur_volt, sb_volt, cur_vsram, sb_vsram);
-			if (unlikely(ret)) {
-				GPUFREQ_LOGE("fail to scale Vgpu: (%d->%d), Vsram_gpu: (%d->%d)",
-					cur_volt, sb_volt, cur_vsram, sb_vsram);
-				goto done_unlock;
-			}
-
-			cur_volt = sb_volt;
-			cur_vsram = sb_vsram;
-		}
+		ret = __gpufreq_volt_walk_gpu(target_volt, target_vsram);
+		if (unlikely(ret))
+			goto done_unlock;
 	}
 
 	g_gpu.cur_oppidx = __gpufreq_get_idx_by_fgpu(target_freq);
@@ -1394,8 +1454,10 @@ static unsigned int __gpufreq_calculate_pcw(unsigned int freq, enum gpufreq_posd
 	 */
 	unsigned int pcw = 0;
 
-	/* only use posdiv 2 or 4 */
-	if ((freq >= POSDIV_4_MIN_FREQ) && (freq <= POSDIV_2_MAX_FREQ)) {
+	/* only use posdiv 2 or 4, and 1 for an overclocked top row above their range */
+	if (((freq >= POSDIV_4_MIN_FREQ) && (freq <= POSDIV_2_MAX_FREQ)) ||
+		(posdiv == POSDIV_POWER_1 && freq > POSDIV_2_MAX_FREQ &&
+		freq <= GPUFREQ_OC_MAX_FREQ)) {
 		pcw = (((freq / TO_MHZ_HEAD * (1 << posdiv)) << DDS_SHIFT)
 			/ MFGPLL_FIN + ROUNDING_VALUE) / TO_MHZ_TAIL;
 	} else {
@@ -1403,6 +1465,13 @@ static unsigned int __gpufreq_calculate_pcw(unsigned int freq, enum gpufreq_posd
 	}
 
 	return pcw;
+}
+
+/* API: frequency (KHz) that CON1 stands for, the inverse of __gpufreq_calculate_pcw() */
+static unsigned int __gpufreq_pcw_to_fgpu(unsigned int pcw, unsigned int posdiv_power)
+{
+	return (((pcw * TO_MHZ_TAIL + ROUNDING_VALUE) * MFGPLL_FIN) >> DDS_SHIFT) /
+		(1 << posdiv_power) * TO_MHZ_HEAD;
 }
 
 static enum gpufreq_posdiv __gpufreq_get_real_posdiv_gpu(void)
@@ -1421,6 +1490,10 @@ static enum gpufreq_posdiv __gpufreq_get_posdiv_by_fgpu(unsigned int freq)
 {
 	struct gpufreq_opp_info *signed_table = g_gpu.signed_table;
 	int i = 0;
+
+	/* above every row of the signed table: an overclocked top row */
+	if (freq > POSDIV_2_MAX_FREQ)
+		return POSDIV_POWER_1;
 
 	for (i = 0; i < g_gpu.signed_opp_num; i++) {
 		if (signed_table[i].freq <= freq)
@@ -1446,7 +1519,7 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
 {
 	enum gpufreq_posdiv cur_posdiv = POSDIV_POWER_1;
 	enum gpufreq_posdiv target_posdiv = POSDIV_POWER_1;
-	unsigned int pcw = 0;
+	unsigned int pcw = 0, pcw_old = 0;
 	unsigned int pll = 0;
 	unsigned int parking = false;
 	int ret = GPUFREQ_SUCCESS;
@@ -1461,6 +1534,7 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
 	 * MFGPLL_CON1[21:0] : MFGPLL_SDM_PCW (DDS)
 	 */
 	cur_posdiv = __gpufreq_get_real_posdiv_gpu();
+	pcw_old = readl(MFGPLL_CON1) & MFGPLL_PCW_MASK;
 	target_posdiv = __gpufreq_get_posdiv_by_fgpu(freq_new);
 	/* compute PCW based on target Freq */
 	pcw = __gpufreq_calculate_pcw(freq_new, target_posdiv);
@@ -1491,12 +1565,19 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
 				ret = GPUFREQ_EINVAL;
 				goto done;
 			}
-			/* 2. compute CON1 with target POSDIV */
-			pll = (readl(MFGPLL_CON1) & 0xF8FFFFFF) | (target_posdiv << POSDIV_SHIFT);
-			/* 3. change POSDIV by writing CON1 */
-			writel(pll, MFGPLL_CON1);
-			/* PLL spec */
-			udelay(20);
+			/*
+			 * A smaller divider on a VCO that did not move would give
+			 * more than either frequency: the check below deals with it.
+			 */
+			if (likely((readl(MFGPLL_CON1) & MFGPLL_PCW_MASK) == pcw)) {
+				/* 2. compute CON1 with target POSDIV */
+				pll = (readl(MFGPLL_CON1) & 0xF8FFFFFF) |
+					(target_posdiv << POSDIV_SHIFT);
+				/* 3. change POSDIV by writing CON1 */
+				writel(pll, MFGPLL_CON1);
+				/* PLL spec */
+				udelay(20);
+			}
 		} else {
 			/* 1. change POSDIV (by MFGPLL_CON1) */
 			pll = (readl(MFGPLL_CON1) & 0xF8FFFFFF) | (target_posdiv << POSDIV_SHIFT);
@@ -1531,10 +1612,32 @@ static int __gpufreq_freq_scale_gpu(unsigned int freq_old, unsigned int freq_new
 	}
 
 	g_gpu.cur_freq = __gpufreq_get_real_fgpu();
-	if (unlikely(g_gpu.cur_freq != freq_new))
+	if (unlikely(g_gpu.cur_freq != freq_new)) {
+		/*
+		 * The overclocked top row is the one frequency that MediaTek did
+		 * not try, and the firmware that carries out the hop has the last
+		 * word. A PLL that is found at the frequency it had, or that hops
+		 * back to it from wherever the firmware left it, did not take the
+		 * new one: the caller gives the overclock up. Anything else is as
+		 * fatal as it was.
+		 */
+		if (g_gpu_oc_khz && freq_new == g_gpu_oc_khz) {
+			if (g_gpu.cur_freq != freq_old &&
+				__gpufreq_get_real_posdiv_gpu() == cur_posdiv) {
+				mtk_fh_set_rate(MFG_PLL_NAME, pcw_old, cur_posdiv);
+				g_gpu.cur_freq = __gpufreq_get_real_fgpu();
+			}
+			if (g_gpu.cur_freq == freq_old) {
+				GPUFREQ_LOGE("the PLL did not take %d (PCW: 0x%x), it is at %d",
+					freq_new, pcw, freq_old);
+				ret = GPUFREQ_OC_REFUSED;
+				goto done;
+			}
+		}
 		__gpufreq_abort(GPUFREQ_GPU_EXCEPTION,
 			"inconsistent scaled Fgpu, cur_freq: %d, target_freq: %d",
 			g_gpu.cur_freq, freq_new);
+	}
 
 	GPUFREQ_LOGD("Fgpu: %d, PCW: 0x%x, CON1: 0x%08x", g_gpu.cur_freq, pcw, pll);
 
@@ -1725,6 +1828,68 @@ done:
 }
 
 /*
+ * API: does one __gpufreq_volt_scale_gpu() keep Vsram - Vgpu <= MAX_BUCK_DIFF?
+ * On the way up it sets Vsram first, on the way down Vgpu.
+ */
+static bool __gpufreq_volt_step_valid(unsigned int vgpu_old, unsigned int vgpu_new,
+	unsigned int vsram_old, unsigned int vsram_new)
+{
+	if (vgpu_new > vgpu_old)
+		return (vsram_new - vgpu_old) <= MAX_BUCK_DIFF;
+	if (vgpu_new < vgpu_old)
+		return (vsram_old - vgpu_new) <= MAX_BUCK_DIFF;
+
+	return true;
+}
+
+/*
+ * API: bring vgpu and vsram to the given Volt from wherever they are, in steps
+ * that keep MIN_BUCK_DIFF <= Vsram - Vgpu <= MAX_BUCK_DIFF, the way
+ * __gpufreq_custom_commit_gpu() did. The springboard of the OPP table steps
+ * from row to row, and there is no row between a top row that was raised by
+ * more than MAX_BUCK_DIFF and the one below it.
+ */
+static int __gpufreq_volt_walk_gpu(unsigned int target_volt, unsigned int target_vsram)
+{
+	unsigned int cur_volt = g_gpu.cur_volt;
+	unsigned int cur_vsram = g_gpu.cur_vsram;
+	unsigned int sb_volt = 0, sb_vsram = 0;
+	int budget = GPUFREQ_OC_WALK_MAX;
+	int ret = GPUFREQ_SUCCESS;
+
+	while (target_volt != cur_volt) {
+		if (target_volt > cur_volt && (target_vsram - cur_volt) > MAX_BUCK_DIFF) {
+			sb_volt = cur_volt + MAX_BUCK_DIFF;
+			sb_vsram = __gpufreq_get_vsram_by_vgpu(sb_volt);
+		} else if (target_volt < cur_volt && (cur_vsram - target_volt) > MAX_BUCK_DIFF) {
+			sb_volt = cur_volt - MAX_BUCK_DIFF;
+			sb_vsram = __gpufreq_get_vsram_by_vgpu(sb_volt);
+		} else {
+			sb_volt = target_volt;
+			sb_vsram = target_vsram;
+		}
+
+		if (unlikely(--budget < 0)) {
+			GPUFREQ_LOGE("no way from Vgpu: %d to %d", g_gpu.cur_volt, target_volt);
+			ret = GPUFREQ_EINVAL;
+			break;
+		}
+
+		ret = __gpufreq_volt_scale_gpu(cur_volt, sb_volt, cur_vsram, sb_vsram);
+		if (unlikely(ret)) {
+			GPUFREQ_LOGE("fail to scale Vgpu: (%d->%d), Vsram_gpu: (%d->%d)",
+				cur_volt, sb_volt, cur_vsram, sb_vsram);
+			break;
+		}
+
+		cur_volt = sb_volt;
+		cur_vsram = sb_vsram;
+	}
+
+	return ret;
+}
+
+/*
  * API: dump power/clk status when bring-up
  */
 static void __gpufreq_dump_bringup_status(struct platform_device *pdev)
@@ -1821,8 +1986,7 @@ static unsigned int __gpufreq_get_real_fgpu(void)
 
 	posdiv_power = (mfgpll & (0x7 << POSDIV_SHIFT)) >> POSDIV_SHIFT;
 
-	freq = (((pcw * TO_MHZ_TAIL + ROUNDING_VALUE) * MFGPLL_FIN) >> DDS_SHIFT) /
-		(1 << posdiv_power) * TO_MHZ_HEAD;
+	freq = __gpufreq_pcw_to_fgpu(pcw, posdiv_power);
 
 	return freq;
 }
@@ -2774,25 +2938,47 @@ static void __gpufreq_interpolate_volt(void)
 	mutex_unlock(&gpufreq_lock);
 }
 
-/* Recompute working table voltages from post-AVS baseline (caller holds gpufreq_lock) */
+/*
+ * Volt of a working table row from its post-AVS baseline, before what oc_uv
+ * asks for the top row (caller holds gpufreq_lock). A row only goes above its
+ * baseline when uv_steps says so, and then not above GPUFREQ_OC_MAX_VOLT.
+ */
+static int __gpufreq_row_volt_locked(int oppidx, unsigned int apply_aging, int uv_steps)
+{
+	int volt = (int)g_gpu_base_volt[oppidx];
+	int max_volt = volt;
+
+	if (apply_aging)
+		volt -= (int)g_gpu.working_table[oppidx].vaging;
+	volt += uv_steps * PMIC_STEP;
+	if (uv_steps > 0)
+		max_volt = max(max_volt, GPUFREQ_OC_MAX_VOLT);
+	if (volt < (int)GPUFREQ_UV_MIN_VOLT)
+		volt = (int)GPUFREQ_UV_MIN_VOLT;
+	if (volt > max_volt)
+		volt = max_volt;
+
+	return volt;
+}
+
+/*
+ * Recompute the working table from the post-AVS baseline and the run-time
+ * tunables: the Volt of every row, and Freq and Volt of the top row
+ * (caller holds gpufreq_lock)
+ */
 static void __gpufreq_recalc_working_volt_locked(unsigned int apply_aging, int uv_steps)
 {
 	int i = 0;
 	int volt = 0;
-	int uv_delta = uv_steps * PMIC_STEP;
 
 	if (!g_gpu.working_table || !g_gpu_base_volt)
 		return;
 
 	for (i = 0; i < g_gpu.opp_num; i++) {
-		volt = (int)g_gpu_base_volt[i];
-		if (apply_aging)
-			volt -= (int)g_gpu.working_table[i].vaging;
-		volt += uv_delta;
-		if (volt < (int)GPUFREQ_UV_MIN_VOLT)
-			volt = (int)GPUFREQ_UV_MIN_VOLT;
-		if (volt > (int)g_gpu_base_volt[i])
-			volt = (int)g_gpu_base_volt[i];
+		volt = __gpufreq_row_volt_locked(i, apply_aging, uv_steps);
+		/* the top row: at least what oc_uv asks for */
+		if (i == 0 && volt < (int)g_gpu_oc_volt)
+			volt = min((int)g_gpu_oc_volt, GPUFREQ_OC_MAX_VOLT);
 
 		g_gpu.working_table[i].volt = (unsigned int)volt;
 		g_gpu.working_table[i].vsram =
@@ -2802,6 +2988,11 @@ static void __gpufreq_recalc_working_volt_locked(unsigned int apply_aging, int u
 			i, apply_aging, uv_steps,
 			g_gpu.working_table[i].volt, g_gpu.working_table[i].vsram);
 	}
+
+	/* the top row: what oc_khz asks for, if that is more than it has */
+	g_gpu.working_table[0].freq = max(g_gpu_oc_khz, g_gpu_base_freq);
+	g_gpu.working_table[0].posdiv =
+		__gpufreq_get_posdiv_by_fgpu(g_gpu.working_table[0].freq);
 
 	if (g_gpu.sb_table)
 		__gpufreq_set_springboard();
@@ -3368,9 +3559,16 @@ static int __gpufreq_init_opp_table(struct platform_device *pdev)
 			g_gpu.working_table[i].vsram, g_gpu.working_table[i].vaging);
 	}
 
+	/* tunables that were given when the module was loaded */
+	mutex_lock(&gpufreq_lock);
+	g_gpu_base_freq = g_gpu.working_table[0].freq;
+	if (g_gpu_oc_khz <= g_gpu_base_freq)
+		g_gpu_oc_khz = 0;
+	mutex_unlock(&gpufreq_lock);
+
 	if (g_aging_enable)
 		__gpufreq_apply_aging(true);
-	else if (g_gpu_uv_steps) {
+	else if (g_gpu_uv_steps || g_gpu_oc_khz || g_gpu_oc_volt) {
 		mutex_lock(&gpufreq_lock);
 		__gpufreq_recalc_working_volt_locked(false, g_gpu_uv_steps);
 		mutex_unlock(&gpufreq_lock);
@@ -3951,41 +4149,171 @@ done:
 	return ret;
 }
 
-/* API: runtime GPU voltage offset in 6.25 mV PMIC steps (-20..0, default 0) */
-static int __gpufreq_uv_steps_set(const char *val, const struct kernel_param *kp)
+/**
+ * ===============================================
+ * Run-time tunables
+ * ===============================================
+ */
+enum gpufreq_oc_param {
+	OC_PARAM_UV_STEPS,
+	OC_PARAM_KHZ,
+	OC_PARAM_VOLT,
+};
+
+/* API: note how long the GPU was on, and on its top row (caller holds gpufreq_lock) */
+static void __gpufreq_oc_account(void)
 {
-	int new_steps = 0, old_steps = 0;
+	ktime_t now = ktime_get();
+	s64 delta = ktime_to_ns(ktime_sub(now, g_gpu_oc_stamp));
+	bool on = g_gpu.power_count > 0;
+	bool top = on && g_gpu.cur_oppidx == 0;
+
+	if (g_gpu_oc_was_on)
+		g_gpu_oc_on_ns += delta;
+	if (g_gpu_oc_was_top)
+		g_gpu_oc_top_ns += delta;
+	if (top && !g_gpu_oc_was_top)
+		g_gpu_oc_top_count++;
+
+	g_gpu_oc_was_on = on;
+	g_gpu_oc_was_top = top;
+	g_gpu_oc_stamp = now;
+}
+
+/*
+ * API: the PLL did not take the frequency of the overclocked top row:
+ * the row is what the table has again (caller holds gpufreq_lock)
+ */
+static void __gpufreq_oc_drop_locked(unsigned int freq)
+{
+	GPUFREQ_LOGE("no overclock: %d did not work, the top row is %d again",
+		freq, g_gpu_base_freq);
+
+	g_gpu_oc_refused = freq;
+	g_gpu_oc_khz = 0;
+	g_gpu_oc_volt = 0;
+	__gpufreq_recalc_working_volt_locked(g_aging_enable, g_gpu_uv_steps);
+}
+
+/*
+ * API: can CON1 be set to exactly this frequency? __gpufreq_freq_scale_gpu()
+ * stops the kernel when the frequency it reads back is not the one it set.
+ */
+static bool __gpufreq_freq_valid(unsigned int freq)
+{
+	enum gpufreq_posdiv posdiv = POSDIV_POWER_1;
+	unsigned int vco = 0, pcw = 0;
+
+	if (freq > GPUFREQ_OC_MAX_FREQ)
+		return false;
+
+	/* the signed table decides once the driver has it */
+	if (g_gpu.signed_table)
+		posdiv = __gpufreq_get_posdiv_by_fgpu(freq);
+	else if (freq <= POSDIV_2_MAX_FREQ)
+		posdiv = POSDIV_POWER_2;
+
+	/* MFGPLL VCO range: 1.5GHz - 3.8GHz */
+	vco = freq << posdiv;
+	if (vco < (POSDIV_2_MIN_FREQ << POSDIV_POWER_2) ||
+		vco > (POSDIV_2_MAX_FREQ << POSDIV_POWER_2))
+		return false;
+
+	pcw = __gpufreq_calculate_pcw(freq, posdiv);
+
+	return pcw && pcw <= MFGPLL_PCW_MASK &&
+		__gpufreq_pcw_to_fgpu(pcw, posdiv) == freq;
+}
+
+/*
+ * API: bring the PLL and the two bucks to the row the driver is on, after
+ * that row changed under it (caller holds gpufreq_lock, GPU is on).
+ * Volt first when it has to rise, Freq first when it falls: in between the
+ * GPU has one of the two frequencies with the higher of the two voltages.
+ */
+static int __gpufreq_oc_retarget_locked(void)
+{
+	const struct gpufreq_opp_info *opp = NULL;
+	int ret = GPUFREQ_SUCCESS;
+
+	if (g_gpu.cur_oppidx < 0 || g_gpu.cur_oppidx >= g_gpu.opp_num)
+		return GPUFREQ_SUCCESS;
+
+	opp = &g_gpu.working_table[g_gpu.cur_oppidx];
+
+	if (opp->volt >= g_gpu.cur_volt) {
+		ret = __gpufreq_volt_walk_gpu(opp->volt, opp->vsram);
+		if (!ret && opp->freq != g_gpu.cur_freq)
+			ret = __gpufreq_freq_scale_gpu(g_gpu.cur_freq, opp->freq);
+	} else {
+		if (opp->freq != g_gpu.cur_freq)
+			ret = __gpufreq_freq_scale_gpu(g_gpu.cur_freq, opp->freq);
+		if (!ret)
+			ret = __gpufreq_volt_walk_gpu(opp->volt, opp->vsram);
+	}
+
+	if (!ret)
+		g_gpu_off_row = false;
+
+	return ret;
+}
+
+/*
+ * API: put a new value of a run-time tunable into effect
+ * value: PMIC steps (int), KHz, or mV x 100; valid: it is in the range of the tunable
+ */
+static int __gpufreq_oc_set(enum gpufreq_oc_param param, unsigned int value, bool valid)
+{
+	unsigned int old_khz = 0, old_volt = 0;
+	int old_steps = 0, own_volt = 0;
 	int ret = 0, pwr_ret = 0;
-	int cur_idx = 0;
-	int uv_mv_x100 = 0, uv_abs_x100 = 0;
-	unsigned int target_volt = 0, target_vsram = 0;
-
-	ret = kstrtoint(val, 10, &new_steps);
-	if (ret)
-		return ret;
-
-	if (new_steps < GPUFREQ_UV_MIN_STEPS || new_steps > GPUFREQ_UV_MAX_STEPS)
-		return -EINVAL;
+	bool same = false;
 
 	mutex_lock(&gpufreq_lock);
 	if (g_gpueb_support) {
 		mutex_unlock(&gpufreq_lock);
 		return -EOPNOTSUPP;
 	}
+	if (param == OC_PARAM_KHZ && value && !__gpufreq_freq_valid(value))
+		valid = false;
 	if (!g_gpu_uv_ready) {
-		g_gpu_uv_steps = new_steps;
+		/*
+		 * Given when the module is loaded: __gpufreq_init_opp_table()
+		 * takes it. A value that is out of range is left out: an error
+		 * would keep the module, and with it the GPU, from loading.
+		 */
+		if (!valid)
+			GPUFREQ_LOGE("tunable %d: %d is out of range, not used",
+				param, (int)value);
+		else if (param == OC_PARAM_UV_STEPS)
+			g_gpu_uv_steps = (int)value;
+		else if (param == OC_PARAM_KHZ)
+			g_gpu_oc_khz = value;
+		else
+			g_gpu_oc_volt = value;
 		mutex_unlock(&gpufreq_lock);
 		return 0;
 	}
-	if (new_steps == g_gpu_uv_steps) {
+	if (!valid) {
 		mutex_unlock(&gpufreq_lock);
-		return 0;
+		return -EINVAL;
 	}
+	/* the frequency the top row has anyway is no overclock */
+	if (param == OC_PARAM_KHZ && value == g_gpu_base_freq)
+		value = 0;
+	if (param == OC_PARAM_UV_STEPS)
+		same = ((int)value == g_gpu_uv_steps);
+	else if (param == OC_PARAM_KHZ)
+		same = (value == g_gpu_oc_khz);
+	else
+		same = (value == g_gpu_oc_volt);
 	mutex_unlock(&gpufreq_lock);
+	if (same)
+		return 0;
 
 	pwr_ret = __gpufreq_power_control(POWER_ON);
 	if (unlikely(pwr_ret < 0)) {
-		GPUFREQ_LOGE("fail to power on GPU for UV update (%d)", pwr_ret);
+		GPUFREQ_LOGE("fail to power on GPU for the new setting (%d)", pwr_ret);
 		return -EIO;
 	}
 
@@ -4000,39 +4328,83 @@ static int __gpufreq_uv_steps_set(const char *val, const struct kernel_param *kp
 	}
 
 	old_steps = g_gpu_uv_steps;
-	g_gpu_uv_steps = new_steps;
-	__gpufreq_recalc_working_volt_locked(g_aging_enable, new_steps);
+	old_khz = g_gpu_oc_khz;
+	old_volt = g_gpu_oc_volt;
 
-	cur_idx = g_gpu.cur_oppidx;
-	if (cur_idx >= 0 && cur_idx < g_gpu.opp_num) {
-		target_volt = g_gpu.working_table[cur_idx].volt;
-		target_vsram = g_gpu.working_table[cur_idx].vsram;
-		if (g_gpu.cur_volt != target_volt) {
-			ret = __gpufreq_volt_scale_gpu(
-				g_gpu.cur_volt, target_volt,
-				g_gpu.cur_vsram, target_vsram);
-			if (unlikely(ret)) {
-				GPUFREQ_LOGE("fail to scale GPU volt for UV (%u->%u): %d",
-					g_gpu.cur_volt, target_volt, ret);
-				g_gpu_uv_steps = old_steps;
-				__gpufreq_recalc_working_volt_locked(g_aging_enable, old_steps);
-				ret = -EIO;
-				goto out_unlock;
-			}
+	if (param == OC_PARAM_UV_STEPS) {
+		g_gpu_uv_steps = (int)value;
+	} else if (param == OC_PARAM_KHZ) {
+		/* the top row does not get slower than the table has it */
+		if (value && value < g_gpu_base_freq) {
+			ret = -EINVAL;
+			goto out_unlock;
 		}
+		g_gpu_oc_khz = value;
+	} else {
+		/* nor does it get less than its own voltage */
+		own_volt = __gpufreq_row_volt_locked(0, g_aging_enable, g_gpu_uv_steps);
+		if (value && (int)value < own_volt) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		g_gpu_oc_volt = value;
 	}
 
-	uv_mv_x100 = new_steps * PMIC_STEP;
-	uv_abs_x100 = uv_mv_x100 < 0 ? -uv_mv_x100 : uv_mv_x100;
-	GPUFREQ_LOGI("set GPU volt_offset_steps=%d (%d.%02d mV), OPP[%02d] vgpu=%u vsram=%u",
-		new_steps, uv_mv_x100 / 100, uv_abs_x100 % 100,
-		cur_idx, g_gpu.cur_volt, g_gpu.cur_vsram);
+	__gpufreq_recalc_working_volt_locked(g_aging_enable, g_gpu_uv_steps);
+
+	ret = __gpufreq_oc_retarget_locked();
+	if (unlikely(ret)) {
+		GPUFREQ_LOGE("fail to set volt_offset_steps=%d oc_khz=%d oc_uv=%d (%d)",
+			g_gpu_uv_steps, g_gpu_oc_khz, g_gpu_oc_volt * 10, ret);
+		if (ret == GPUFREQ_OC_REFUSED)
+			g_gpu_oc_refused = g_gpu_oc_khz;
+		/*
+		 * Back to what was in effect. A PLL that did not take a new
+		 * frequency is where it was, and nothing else of the row
+		 * changes with oc_khz.
+		 */
+		g_gpu_uv_steps = old_steps;
+		g_gpu_oc_khz = old_khz;
+		g_gpu_oc_volt = old_volt;
+		__gpufreq_recalc_working_volt_locked(g_aging_enable, g_gpu_uv_steps);
+		ret = (ret == GPUFREQ_OC_REFUSED) ? -ERANGE : -EIO;
+		goto out_unlock;
+	}
+
+	if (param == OC_PARAM_KHZ)
+		g_gpu_oc_refused = 0;
+
+	/* count the time on the top row from here */
+	__gpufreq_oc_account();
+	g_gpu_oc_on_ns = 0;
+	g_gpu_oc_top_ns = 0;
+	g_gpu_oc_top_count = 0;
+
+	GPUFREQ_LOGI("volt_offset_steps=%d oc_khz=%d oc_uv=%d, top row: %d KHz, Vgpu: %d",
+		g_gpu_uv_steps, g_gpu_oc_khz, g_gpu_oc_volt * 10,
+		g_gpu.working_table[0].freq, g_gpu.working_table[0].volt);
+	GPUFREQ_LOGI("OPP[%02d] Freq: %d, Vgpu: %d, Vsram: %d",
+		g_gpu.cur_oppidx, g_gpu.cur_freq, g_gpu.cur_volt, g_gpu.cur_vsram);
 
 out_unlock:
 	mutex_unlock(&gpufreq_lock);
 	__gpufreq_power_control(POWER_OFF);
 
 	return ret;
+}
+
+/* API: runtime GPU voltage offset of every row in 6.25 mV PMIC steps (-20..32, default 0) */
+static int __gpufreq_uv_steps_set(const char *val, const struct kernel_param *kp)
+{
+	int new_steps = 0;
+	int ret = 0;
+
+	ret = kstrtoint(val, 10, &new_steps);
+	if (ret)
+		return ret;
+
+	return __gpufreq_oc_set(OC_PARAM_UV_STEPS, (unsigned int)new_steps,
+		new_steps >= GPUFREQ_UV_MIN_STEPS && new_steps <= GPUFREQ_UV_MAX_STEPS);
 }
 
 static int __gpufreq_uv_steps_get(char *buffer, const struct kernel_param *kp)
@@ -4052,7 +4424,135 @@ static const struct kernel_param_ops gpufreq_uv_steps_ops = {
 };
 module_param_cb(volt_offset_steps, &gpufreq_uv_steps_ops, &g_gpu_uv_steps, 0644);
 MODULE_PARM_DESC(volt_offset_steps,
-	"GPU voltage offset in 6.25 mV PMIC steps (-20..0, default 0; floor 550 mV)");
+	"GPU voltage offset of every row in 6.25 mV PMIC steps (-20..32, default 0; 550 to 1100 mV)");
+
+/* API: runtime frequency of the top row in KHz, 0: as the table has it */
+static int __gpufreq_oc_khz_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int khz = 0;
+	int ret = 0;
+
+	ret = kstrtouint(val, 10, &khz);
+	if (ret)
+		return ret;
+
+	/* down to a MHz: the frequencies the PLL can be set to exactly */
+	return __gpufreq_oc_set(OC_PARAM_KHZ, khz - khz % GPUFREQ_OC_FREQ_STEP,
+		khz <= GPUFREQ_OC_MAX_FREQ);
+}
+
+static int __gpufreq_oc_khz_get(char *buffer, const struct kernel_param *kp)
+{
+	unsigned int khz = 0;
+
+	mutex_lock(&gpufreq_lock);
+	khz = g_gpu_oc_khz;
+	mutex_unlock(&gpufreq_lock);
+
+	return scnprintf(buffer, PAGE_SIZE, "%u\n", khz);
+}
+
+static const struct kernel_param_ops gpufreq_oc_khz_ops = {
+	.set = __gpufreq_oc_khz_set,
+	.get = __gpufreq_oc_khz_get,
+};
+module_param_cb(oc_khz, &gpufreq_oc_khz_ops, NULL, 0644);
+MODULE_PARM_DESC(oc_khz,
+	"GPU frequency of the top row in KHz (0 = as the table has it, default; up to 2000000)");
+
+/* API: runtime voltage of the top row in uV, 0: its own */
+static int __gpufreq_oc_uv_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int uv = 0;
+	int ret = 0;
+
+	ret = kstrtouint(val, 10, &uv);
+	if (ret)
+		return ret;
+
+	if (uv > GPUFREQ_OC_MAX_VOLT * 10)
+		return __gpufreq_oc_set(OC_PARAM_VOLT, 0, false);
+
+	/* up to the next step of the PMIC */
+	return __gpufreq_oc_set(OC_PARAM_VOLT,
+		DIV_ROUND_UP(uv, PMIC_STEP * 10) * PMIC_STEP, true);
+}
+
+static int __gpufreq_oc_uv_get(char *buffer, const struct kernel_param *kp)
+{
+	unsigned int volt = 0;
+
+	mutex_lock(&gpufreq_lock);
+	volt = g_gpu_oc_volt;
+	mutex_unlock(&gpufreq_lock);
+
+	return scnprintf(buffer, PAGE_SIZE, "%u\n", volt * 10);
+}
+
+static const struct kernel_param_ops gpufreq_oc_uv_ops = {
+	.set = __gpufreq_oc_uv_set,
+	.get = __gpufreq_oc_uv_get,
+};
+module_param_cb(oc_uv, &gpufreq_oc_uv_ops, NULL, 0644);
+MODULE_PARM_DESC(oc_uv,
+	"GPU voltage of the top row in uV (0 = its own, default; up to 1100000)");
+
+/* API: what the tunables amount to, and how much the GPU uses its top row */
+static int __gpufreq_oc_status_get(char *buffer, const struct kernel_param *kp)
+{
+	const struct gpuppm_limit_info *limit_table = gpuppm_get_limit_table(TARGET_GPU);
+	unsigned int limiter = gpuppm_get_c_limiter(TARGET_GPU);
+	int ceiling = gpuppm_get_ceiling(TARGET_GPU);
+	const struct gpufreq_opp_info *top = NULL;
+	int own_volt = 0, len = 0;
+
+	mutex_lock(&gpufreq_lock);
+
+	if (g_gpueb_support || !g_gpu_uv_ready || !g_gpu.working_table) {
+		len = scnprintf(buffer, PAGE_SIZE, "the driver has no OPP table\n");
+		goto done_unlock;
+	}
+
+	__gpufreq_oc_account();
+	top = &g_gpu.working_table[0];
+	own_volt = __gpufreq_row_volt_locked(0, g_aging_enable, g_gpu_uv_steps);
+
+	len += scnprintf(buffer + len, PAGE_SIZE - len,
+		"top row: %u kHz, %u.%02u mV (without oc_khz and oc_uv: %u kHz, %d.%02d mV)\n",
+		top->freq, top->volt / 100, top->volt % 100,
+		g_gpu_base_freq, own_volt / 100, own_volt % 100);
+	len += scnprintf(buffer + len, PAGE_SIZE - len,
+		"accepted: oc_khz %u to %u, oc_uv %d to %d\n",
+		g_gpu_base_freq, GPUFREQ_OC_MAX_FREQ,
+		own_volt * 10, GPUFREQ_OC_MAX_VOLT * 10);
+	len += scnprintf(buffer + len, PAGE_SIZE - len,
+		"now: row %d, %u kHz, %u.%02u mV, GPU %s\n",
+		g_gpu.cur_oppidx, g_gpu.cur_freq,
+		g_gpu.cur_volt / 100, g_gpu.cur_volt % 100,
+		g_gpu.power_count > 0 ? "on" : "off");
+	len += scnprintf(buffer + len, PAGE_SIZE - len,
+		"highest row allowed: %d (%s)\n", ceiling,
+		(limit_table && limiter < LIMIT_NUM) ? limit_table[limiter].name : "no limit");
+	len += scnprintf(buffer + len, PAGE_SIZE - len,
+		"since the last change: GPU on %llu ms, on the top row %llu ms, went there %u times\n",
+		div_u64((u64)g_gpu_oc_on_ns, NSEC_PER_MSEC),
+		div_u64((u64)g_gpu_oc_top_ns, NSEC_PER_MSEC),
+		g_gpu_oc_top_count);
+	if (g_gpu_oc_refused)
+		len += scnprintf(buffer + len, PAGE_SIZE - len,
+			"the PLL did not take %u kHz\n", g_gpu_oc_refused);
+
+done_unlock:
+	mutex_unlock(&gpufreq_lock);
+
+	return len;
+}
+
+static const struct kernel_param_ops gpufreq_oc_status_ops = {
+	.get = __gpufreq_oc_status_get,
+};
+module_param_cb(oc_status, &gpufreq_oc_status_ops, NULL, 0444);
+MODULE_PARM_DESC(oc_status, "What the tunables amount to and how much the top row is used");
 
 /* API: gpufreq driver remove */
 static int __gpufreq_pdrv_remove(struct platform_device *pdev)

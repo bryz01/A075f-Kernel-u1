@@ -37,6 +37,18 @@ uint32_t eem_log_size;
 static int eem_log_en;
 static int eem_last_offset[NR_EEMSN_DET];
 static unsigned int eem_last_offset_ipi_ret[NR_EEMSN_DET];
+static int eem_last_clamp[NR_EEMSN_DET];
+static unsigned int eem_last_clamp_ipi_ret[NR_EEMSN_DET];
+
+/*
+ * eem_offset and eem_setclamp count in steps of 6.25 mV. MediaTek accepts
+ * 30 in both directions. Upwards more is accepted here, for an overclocked
+ * top row: 70 steps are 437.5 mV. The kernel only passes the number on. What
+ * the MCUPM does with it is not known for values above 30; reading the file
+ * back shows what the MCUPM holds (hw_offset, hw_clamp).
+ */
+#define EEM_STEPS_MIN		(-30)
+#define EEM_STEPS_MAX		70
 
 
 void __iomem *eem_csram_base;
@@ -123,6 +135,17 @@ out:
 
 static int eem_setclamp_proc_show(struct seq_file *m, void *v)
 {
+	unsigned int bank_id = 0;
+
+	for (bank_id = 0; bank_id < NR_EEMSN_DET; bank_id++) {
+		int hw_clamp = eemsn_log ?
+			(int)eemsn_log->det_log[bank_id].volt_clamp : 0;
+
+		seq_printf(m, "bank %u: req_clamp=%d hw_clamp=%d ipi_ret=%u\n",
+			bank_id, eem_last_clamp[bank_id], hw_clamp,
+			eem_last_clamp_ipi_ret[bank_id]);
+	}
+
 	return 0;
 }
 
@@ -136,6 +159,7 @@ static ssize_t eem_setclamp_proc_write(struct file *file,
 	char *buf = (char *) __get_free_page(GFP_USER);
 	char *p = NULL;
 	int volt_clamp = 0;
+	unsigned int ipi_ret = 0;
 	unsigned int  bank_id = 0;
 	char *cmd_str = NULL;
 	struct eemsn_ipi_data eem_data;
@@ -161,16 +185,19 @@ static ssize_t eem_setclamp_proc_write(struct file *file,
 
 	p = skip_spaces(p);
 	if (!kstrtoint(p, 10, &volt_clamp)) {
-		if ((volt_clamp < -30) || (volt_clamp > 30))
+		if ((volt_clamp < EEM_STEPS_MIN) || (volt_clamp > EEM_STEPS_MAX))
 			goto out;
 
 		ret = 0;
 		memset(&eem_data, 0, sizeof(struct eemsn_ipi_data));
 		eem_data.u.data.arg[0] = bank_id;
 		eem_data.u.data.arg[1] = (unsigned int)volt_clamp;
-		eem_to_up(IPI_EEMSN_SETCLAMP_PROC_WRITE, &eem_data);
+		ipi_ret = eem_to_up(IPI_EEMSN_SETCLAMP_PROC_WRITE, &eem_data);
+		eem_last_clamp[bank_id] = volt_clamp;
+		eem_last_clamp_ipi_ret[bank_id] = ipi_ret;
 
-		pr_debug("set volt_clamp %d\n", volt_clamp);
+		pr_info("eem_setclamp bank=%u clamp=%d ipi_ret=%u\n",
+			bank_id, volt_clamp, ipi_ret);
 	} else {
 		pr_debug("bad argument_1!! argument should be \"0\"\n");
 	}
@@ -439,7 +466,7 @@ static ssize_t eem_offset_proc_write(struct file *file,
 
 	p = skip_spaces(p);
 	if (!kstrtoint(p, 10, &offset)) {
-		if ((offset < -30) || (offset > 30))
+		if ((offset < EEM_STEPS_MIN) || (offset > EEM_STEPS_MAX))
 			goto out;
 
 		ret = 0;
