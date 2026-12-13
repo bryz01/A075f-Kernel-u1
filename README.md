@@ -15,7 +15,8 @@ RAM model.
 | Crypto | ARMv8 crypto-extension GHASH (GCM) and CCM, arm64-optimised SHA-512, LZ4HC | kernel image |
 | Compiler | `-mtune=cortex-a76` | image and modules |
 | Input | The two functions the stock input booster needs are exported, so the stock touch boost loads as it does with the stock kernel | kernel image |
-| GPU | Stock-signed 1100 MHz OPP enabled, undervolt parameter (default 0 = stock voltage), AVS kept | `mtk_gpufreq_mt6789.ko` |
+| GPU | Stock-signed 1100 MHz OPP enabled, voltage offset for every row (default 0 = stock voltage), AVS kept | `mtk_gpufreq_mt6789.ko` |
+| GPU | Overclock: frequency and voltage of the fastest operating point can be raised at run time; values up to 2.0 GHz and 1.1 V are accepted, which says nothing about what the GPU reaches; stock after boot, see "GPU overclock" | `mtk_gpufreq_mt6789.ko` |
 | CPU | Overclock: the fastest operating point of both clusters can be raised at run time; values up to 3.5 GHz are accepted, which says nothing about what the chip reaches; stock after boot, see "CPU overclock" | kernel image |
 | CPU | Per-bank EEM voltage offset under `/proc/eem`, up to 70 steps (default 0 = stock voltage) | `cpuhvfs.ko` |
 | Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
@@ -735,6 +736,202 @@ run a second time with the values of `a17_defconfig`. How the simulated
 firmware holds back is an assumption. The test says nothing about what the
 real firmware does with a changed row, or the chip with 3.5 GHz.
 
+## GPU overclock
+
+`mtk_gpufreq_mt6789.ko` can raise the frequency and the voltage of the
+fastest GPU operating point while the phone runs. This is a module of
+`vendor_dlkm`: the rebuilt module has to be on the phone (see "Installing
+rebuilt modules"). The kernel image alone does nothing to the GPU.
+
+| | In MediaTek's table | Accepted up to | After boot |
+|---|---|---|---|
+| Frequency of the top row | 1100 MHz | 2000 MHz | as in the table |
+| Voltage of the top row | 900 mV, or less where the fuses of the chip say so | 1100 mV | as in the table |
+| Voltage of all rows | | 200 mV more, 125 mV less | as in the table |
+
+**None of this has run on a phone.** The limits are what the code accepts,
+not what the GPU is known to reach: 2000 MHz is 82 % above the top row, and
+1100 mV is 200 mV above the highest voltage MediaTek signed off for it. The
+one hint in this repository is on its older branches `main`,
+`gpu-oc-perm-ksu` and `gpu-oc2`: they build 1209 or 1212 MHz at 900 mV into
+the table, with the comment "validated live". That is why the module starts
+with the table as it is and takes the values at run time: one that does not
+work then costs a restart instead of a phone that no longer boots.
+
+### How it works
+
+On this phone the kernel sets the clock and the voltage of the GPU itself
+(`gpueb-support = <0>` in the device tree of the stock `vendor_boot`). The
+driver has a table of 45 operating points, called rows here, from 1100 MHz
+(row 0) down to 390 MHz. The GPU governor, GED, asks for a row. The driver
+then sets the PLL of the GPU, through MediaTek's frequency hopping, which
+the MCUPM firmware carries out, and the two regulators of the PMIC, VGPU
+and VSRAM_GPU.
+
+`oc_khz` and `oc_uv` change row 0 and nothing else. The other 44 rows keep
+their frequency, and their voltage unless `volt_offset_steps` moves all
+rows. Whatever the three are set to, the driver sees to it that:
+
+* VGPU does not go above 1100 mV or below 550 mV.
+* VSRAM_GPU is never below VGPU and never more than 200 mV above it, which
+  is MediaTek's rule for the two. Between rows that are further apart, both
+  go in steps of 200 mV. The stock driver steps from row to row for this and
+  would not come back from a top row that is more than 200 mV above the
+  next one.
+* The voltage rises before the frequency does and falls after it.
+* The PLL stays in the range that MediaTek's comment gives for it, a VCO of
+  1.5 to 3.8 GHz. Up to 1900 MHz that is the divider the upper rows use
+  anyway; from there to 2000 MHz it is the divider by 1, which the stock
+  driver never uses.
+* A PLL that does not take a frequency costs the overclock and nothing
+  else. The firmware carries out the hop, and whether it has limits of its
+  own is not known. The stock driver stops the kernel when the PLL is not
+  where it should be. For the overclocked row this driver looks first: if
+  the PLL is still at the frequency it had, the row goes back to the table
+  values and `oc_status` says `the PLL did not take ... kHz`.
+
+### Using it
+
+Root shell, parameters in `/sys/module/mtk_gpufreq_mt6789/parameters/`:
+
+| Parameter | Meaning |
+|---|---|
+| `oc_khz` | Frequency of the top row in kHz, 1100000 to 2000000. `0` = as the table has it (default). Rounded down to a MHz. |
+| `oc_uv` | Voltage of the top row in µV, from the voltage the row has by itself up to 1100000. `0` = the row's own (default). Rounded up to a step of the PMIC, 6.25 mV. |
+| `volt_offset_steps` | Moves the voltage of every row, in steps of 6.25 mV: -20 to 32, `0` = as the table has it (default). No row goes below 550 mV or above 1100 mV. |
+| `oc_status` | Read only: the top row, where the GPU is now, and how much it uses the top row. |
+
+    # cd /sys/module/mtk_gpufreq_mt6789/parameters
+    # cat oc_status
+    top row: 1100000 kHz, 856.25 mV (without oc_khz and oc_uv: 1100000 kHz, 856.25 mV)
+    accepted: oc_khz 1100000 to 2000000, oc_uv 856250 to 1100000
+    now: row 32, 700000 kHz, 662.50 mV, GPU off
+    highest row allowed: 0 (no limit)
+    since the last change: GPU on 0 ms, on the top row 0 ms, went there 0 times
+    # echo 1150000 > oc_khz
+    # cat oc_status
+
+The numbers above are from the test, for a chip whose fuses give the top
+row 856.25 mV. The first line of your phone shows what its chip has.
+
+* `top row` is what row 0 holds now, and what it would hold without the two
+  parameters. The second voltage already contains `volt_offset_steps`.
+* `now` is the row the GPU is on, with the frequency and the voltage as the
+  driver read them back from the PLL register and the regulator when it
+  last set them. `GPU off`: the GPU is powered down, as it often is between
+  frames; the values are the last ones.
+* `highest row allowed` is the limit that the heat and battery limiters put
+  on the GPU, with the name of the limiter. Any number above 0 means that
+  the top row is out of use for now.
+* `since the last change` counts from the last write that changed a value:
+  how long the GPU was powered, how long of that on row 0, and how often it
+  went to row 0. Run a benchmark and read it again: this is the share of
+  the run that the overclocked row was in use.
+
+Go up in steps of 25 to 50 MHz and load the GPU for a few minutes after
+each one, with a benchmark or a game. A frequency that is too high shows as
+wrong pictures (flickering triangles, missing textures), apps that close, a
+freeze or a restart. After a restart everything is as the table has it.
+When a frequency stops working, `oc_uv` can give the row more voltage; go
+in steps of 25 mV (25000). The voltage the row has by itself can be below
+900 mV, because the fuses of the chip trim it for 1100 MHz. The older
+branches ran their 1209 and 1212 MHz at the full 900 mV, which is
+`echo 900000 > oc_uv`.
+
+The power the GPU turns into heat grows with the frequency and with the
+square of the voltage: 1300 MHz at 1000 mV is about 1.5 times the power of
+1100 MHz at 900 mV, 2000 MHz at 1100 mV would be 2.7 times. More voltage
+also wears the chip out faster. The limits catch a typing error; they say
+nothing about what the chip tolerates, or about the current the regulator
+can deliver.
+
+A write that is refused changes nothing:
+
+| Error, as the shell prints it | Meaning |
+|---|---|
+| `EINVAL`, "Invalid argument" | Not a number, outside the range, or below what the row has by itself. |
+| `ERANGE`, "Math result not representable" | The GPU was on the top row and the PLL did not take the frequency. |
+| `EBUSY`, "Device or resource busy" | One of MediaTek's debug nodes holds the GPU at a fixed row or frequency. |
+| `EOPNOTSUPP`, "Operation not supported on transport endpoint" | The device tree hands the GPU clock to the GPUEB firmware. Not the case on the A07. |
+
+`echo 0` into a parameter takes it back at once.
+
+### What else to know
+
+* GED copies the table once, when it starts, and keeps 1100 MHz for the top
+  row in its copy. It asks for rows by number, so the top row is the
+  overclocked one whenever it asks for it, and its usual way of choosing,
+  from the time a frame took, picks the top row in the same cases as
+  before. Its fallback, which goes by load alone, works out when to leave
+  the top row from the two frequencies in its copy. With an overclock it
+  leaves too early, finds the next row too slow and comes back, so at loads
+  somewhat below full the GPU can swing between rows 0 and 1. In
+  `oc_status` that shows as many visits with little time. From 95 % load on
+  it stays on the top row.
+* `/sys/kernel/gpu/gpu_clock` and `gpu_freq_table` read the driver's table
+  and show the new frequency. `/sys/kernel/ged/hal/current_freqency` shows
+  GED's copy.
+* `cat /proc/gpufreqv2/gpufreq_status` has `FmeterFreq`: the output of the
+  PLL as the frequency meter of the SoC measures it. That is the clock the
+  GPU gets, not what the GPU makes of it.
+* The heat limiters work with row numbers and with the power the driver
+  works out for each row, so they keep working; an overclocked row is
+  counted with its higher power and is the first one they take away.
+* The three values are ordinary module parameters. Given when the module is
+  loaded they are in the table from the start, GED's copy included; a value
+  that is out of range is then left out, with a line in the kernel log,
+  instead of keeping the module from loading. Nothing in this repository
+  sets them at load time. **A phone that cannot run at a value it gets
+  while booting does not get through boot.**
+
+### MediaTek's debug node
+
+`/proc/gpufreqv2/fix_custom_freq_volt` belongs to the stock driver. Writing
+a frequency in kHz and a voltage in units of 10 µV, for instance
+`1200000 95000`, puts the GPU there and keeps it there, without the governor,
+until `0 0` is written. It is the quickest way to find out what the GPU
+does at one frequency and voltage.
+
+In MediaTek's code, which the stock module is built from, this node stops
+the kernel when the voltage is not a step of the PMIC or the frequency is
+one the PLL cannot be set to exactly. It accepts up to 1293 mV. When the
+frequency goes one way and the voltage the other, it can walk the voltage
+away from the target in steps of 200 mV until the PMIC refuses, and then
+stops the kernel. So do not use it with the stock module.
+
+The rebuilt module refuses what it cannot do: it takes multiples of 100 kHz
+from 375 to 1900 MHz, except 950.1 to 961.9 MHz, where the divider it would
+use takes the PLL out of its range, and voltages in steps of 6.25 mV (625)
+from 550 to 1100 mV; and the voltage goes the right way. After `0 0` the
+next request of the governor brings the GPU back to a row. The values of
+`oc_khz`, `oc_uv` and `volt_offset_steps` cannot be changed while the node
+holds the GPU.
+
+### Testing a change to the code
+
+    $ tools/gpufreq_oc_test/run.sh
+
+compiles `gpufreq_mt6789.c` for the PC (needs gcc) and runs it, from its
+probe function on, against a model of the PLL with its hopping, the two
+regulators and the power domains. The model knows the rules above and stops
+at the first one that is broken, at a `BUG_ON()`, at a lock taken twice and
+at a loop that does not end. The scenarios set the three parameters to
+whatever they accept while the GPU changes rows and powers on and off, go
+through every frequency `oc_khz` takes, use MediaTek's debug nodes in
+between, and let the model's firmware refuse a frequency. Four sets of fuse
+values stand for different chips.
+
+`trace.expected` holds a checksum of everything the driver wrote to the
+hardware, in order, in runs that leave the parameters in the range they had
+before the overclock. It was made with the driver as it was before
+(`run.sh -b FILE` prints it for any version of the file), and the test
+fails when the checksum changes: with nothing set, the driver treats the
+hardware as it did.
+
+The model is built from the driver's own comments and constants. It says
+nothing about what the real PLL, the firmware or the GPU do at 2000 MHz or
+1100 mV.
+
 ## Runtime tunables
 
 These exist only when the rebuilt modules are installed. The `cpufreq_limit`
@@ -743,10 +940,11 @@ A07 firmware does not have; `swap --add cpuhvfs` adds the second one.
 
 | Path | Meaning |
 |---|---|
-| `/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps` | GPU voltage offset in 6.25 mV steps, -20..0, default 0 (stock); never below 550 mV |
+| `/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps` | GPU voltage offset of every row in 6.25 mV steps, -20..32, default 0 (stock); never below 550 mV or above 1100 mV |
+| `/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz`, `oc_uv`, `oc_status` | Frequency and voltage of the fastest GPU row, default 0 (stock), and what they amount to. See "GPU overclock" |
 | `/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc` | SoC temperature in m°C below which the GPU thermal limiters are ignored; 0 = stock behaviour, 60000..95000, default 85000 |
 | `/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc` | Same gate for Samsung's `cpufreq_max_limit`; same range and default |
 | `/sys/module/thermal_interface/parameters/ttj_floor_mc` | Minimum target junction temperature in m°C; 0 = stock, 60000..95000, default 85000 |
 | `eem_offset` under `/proc/eem/` | Per-bank CPU EEM voltage offset in 6.25 mV steps, -30..70, default 0 (stock). Write `<bank> <steps>`; by MediaTek's header bank 0 is the little cluster and 1 the big one. A read shows what was written (`req_offset`) and what the firmware holds (`hw_offset`). See "Voltage" |
 | `eem_setclamp` under `/proc/eem/` | Per-bank clamp of the firmware's voltage adjustment; same steps, range and format, default 0 (stock). A read shows `req_clamp` and `hw_clamp` |
-| `eem_cur_volt` under `/proc/eem/` | Read only: asks the firmware for its tables as they are now and prints frequency and voltage code of every row. Read it before the two files above, whose `hw_` numbers come from the same report of the firmware |
+| `eem_cur_volt` under `/proc/eem/` | Read only: asks the firmware to bring its report up to date and prints frequency and voltage code of every row. The `hw_` numbers of the two files above are read from the same report. Whether the firmware keeps them current by itself or only on this request is not known, so read this file first |
