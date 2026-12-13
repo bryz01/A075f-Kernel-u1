@@ -1105,6 +1105,25 @@ static void limits(unsigned int unused)
 		       bad[i].text, bad[i].which);
 	}
 
+	/*
+	 * A limiter that names a frequency gets the slowest row that is at
+	 * least as fast. The top of the stock table, which is how the heat
+	 * limiter says "no limit", is still the top row.
+	 */
+	expect(__gpufreq_get_idx_by_fgpu(1100000) == 0 && __gpufreq_get_idx_by_fgpu(1300000) == 0 &&
+	       __gpufreq_get_idx_by_fgpu(1500000) == 0 && __gpufreq_get_idx_by_fgpu(1086000) == 1 &&
+	       __gpufreq_get_idx_by_fgpu(1087000) == 0 && __gpufreq_get_idx_by_fgpu(390000) == 44,
+	       "rows for 1100, 1300, 1500, 1086, 1087 and 390 MHz: %d %d %d %d %d %d",
+	       __gpufreq_get_idx_by_fgpu(1100000), __gpufreq_get_idx_by_fgpu(1300000),
+	       __gpufreq_get_idx_by_fgpu(1500000), __gpufreq_get_idx_by_fgpu(1086000),
+	       __gpufreq_get_idx_by_fgpu(1087000), __gpufreq_get_idx_by_fgpu(390000));
+	/* and one that names a power gets the row of the table as it is now */
+	expect(g_gpu.working_table[0].power > g_gpu.working_table[1].power &&
+	       __gpufreq_get_idx_by_pgpu(g_gpu.working_table[0].power) == 0 &&
+	       __gpufreq_get_idx_by_pgpu(g_gpu.working_table[1].power) == 1,
+	       "power of the two top rows: %u and %u mW", g_gpu.working_table[0].power,
+	       g_gpu.working_table[1].power);
+
 	/* the extremes are accepted, and the rails stop at the limits */
 	ret = set_khz(2000000);
 	expect(!ret && g_gpu.working_table[0].freq == 2000000, "oc_khz = 2000000 returns %d", ret);
