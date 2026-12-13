@@ -874,9 +874,11 @@ A write that is refused changes nothing:
 * `cat /proc/gpufreqv2/gpufreq_status` has `FmeterFreq`: the output of the
   PLL as the frequency meter of the SoC measures it. That is the clock the
   GPU gets, not what the GPU makes of it.
-* The heat limiters work with row numbers and with the power the driver
-  works out for each row, so they keep working; an overclocked row is
-  counted with its higher power and is the first one they take away.
+* The heat and battery limiters name a frequency or a power budget, and
+  the driver turns it into a row with the table as it is now, so they keep
+  working. An overclocked row counts with its higher power and is the first
+  one they take away. "No limit" from the heat side arrives as 1100 MHz,
+  the top of its own list, and still means row 0.
 * The three values are ordinary module parameters. Given when the module is
   loaded they are in the table from the start, GED's copy included; a value
   that is out of range is then left out, with a line in the kernel log,
