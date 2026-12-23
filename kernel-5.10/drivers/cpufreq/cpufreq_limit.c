@@ -54,7 +54,8 @@ DEFINE_MUTEX(cpufreq_limit_mutex);
 
 #define CPUFREQ_THERMAL_CEIL_DEFAULT_MC	(85000)
 #define CPUFREQ_THERMAL_CEIL_MIN_MC	(60000)
-#define CPUFREQ_THERMAL_CEIL_MAX_MC	(95000)
+/* 3.5 C below the reset by the sensor hardware (113.5 C, soc_temp_lvts.c) */
+#define CPUFREQ_THERMAL_CEIL_MAX_MC	(110000)
 #define CPUFREQ_THERMAL_HYST_MC		(2000)
 #define CPUFREQ_THERMAL_POLL_MS		(1000)
 
@@ -394,7 +395,7 @@ static const struct kernel_param_ops ssrm_thermal_ceiling_ops = {
 module_param_cb(thermal_ceiling_mc, &ssrm_thermal_ceiling_ops,
 		&g_ssrm_ceiling_mc, 0644);
 MODULE_PARM_DESC(thermal_ceiling_mc,
-	"SoC temp ceiling in mC before Samsung cpufreq_max_limit applies (0=stock, 60000..95000, default 85000)");
+	"SoC temp ceiling in mC before Samsung cpufreq_max_limit applies (0=stock, 60000..110000, default 85000)");
 
 static ssize_t cpufreq_max_limit_show(struct kobject *kobj,
 					struct kobj_attribute *attr,

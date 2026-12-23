@@ -8,10 +8,13 @@
  * alone when it should. What a real firmware does with a changed table is
  * not modelled.
  *
- *   test runtime | boot | early | limit | bootlimit | nodomain | wrongdriver |
- *        badvolt [verbose]
+ *   test runtime | boot | early | limit | bootlimit | nolimits | ceiling |
+ *        nodomain | wrongdriver | badvolt [verbose]
  */
 #include "mock.h"
+
+/* The real one, see run.sh: how cpufreq takes its maximum frequency. */
+#include <linux/helioz_limits.h>
 
 /* ---- the simulated machine ------------------------------------------- */
 
@@ -430,12 +433,16 @@ static int nrows(int k)
 	return i;
 }
 
+/* drivers/cpufreq/helioz_limits.c: freq_limits is N */
+bool helioz_no_freq_limits;
+
 void refresh_frequency_limits(struct cpufreq_policy *p)
 {
 	int k = dom_of(p);
 
 	assert(p->rwsem.held);
-	p->max = min(qos_max(p), p->cpuinfo.max_freq);
+	/* as cpufreq_set_policy() takes its maximum */
+	p->max = min((unsigned int)helioz_limits_max(p, qos_max(p)), p->cpuinfo.max_freq);
 	p->max = max(p->max, tbl[k][nrows(k) - 1].frequency);
 	p->min = min(max(qos_min(p), p->cpuinfo.min_freq), p->max);
 }
@@ -1785,6 +1792,92 @@ static void test_limit(void)
 	CHECK_EQ(violations, 0);
 }
 
+/*
+ * helioz_limits has cpufreq ignore the requests for a lower maximum. The one
+ * of this code is not among them: without it a row would be rewritten while
+ * it is in use, and a cluster would sleep on a row that is not the firmware's.
+ */
+static struct freq_qos_request battery_req;
+
+static void test_nolimits(void)
+{
+	struct oc_dom *big = &oc_doms[1];
+
+	firmware_boot();
+	CHECK_EQ(oc_init(), 0);
+	IDX(0) = IDX(1) = 3;
+	driver_probe(0);
+	driver_probe(1);
+	settle();
+	go(1, 4);
+	CHECK_EQ(helioz_cpu_oc_own_limit(&pol[0]), INT_MAX);
+	CHECK_EQ(helioz_cpu_oc_own_limit(&pol[1]), INT_MAX);
+
+	/* a driver limits the big cluster, as the protection of a weak battery does */
+	down_write(&pol[1].rwsem);
+	freq_qos_add_request(&pol[1].constraints, &battery_req, FREQ_QOS_MAX, 1200000);
+	up_write(&pol[1].rwsem);
+	settle();
+	CHECK_EQ(pol[1].max, 1200000);
+	CHECK(strstr(status(), "these requests are ignored") == NULL);
+
+	helioz_no_freq_limits = true;
+	settle();
+	CHECK_EQ(pol[1].max, 2200000);
+	CHECK_EQ(pol[0].max, 2000000);
+	CHECK(strstr(status(), "all requests together 1200000 kHz\n"
+		     "  note: these requests are ignored, helioz_limits.freq_limits is N\n") != NULL);
+
+	/* a frequency is taken as without that limit, under the limit of this code */
+	CHECK_EQ(set(&param_big_khz, "2500000"), 0);
+	CHECK_EQ(MHZ(1), 2500);
+	CHECK_EQ(row0_limit[1], 2100000);
+	CHECK_EQ(pol[1].max, 2500000);
+	CHECK_EQ(qos_count(&pol[1]), 2);
+	CHECK_EQ(helioz_cpu_oc_own_limit(&pol[1]), INT_MAX);
+	CHECK_EQ(violations, 0);
+	go(1, 0);
+	CHECK_EQ(IDX(1), 0);
+
+	/* a suspend: the cluster is kept below its top row all the same */
+	pm_nb->notifier_call(pm_nb, PM_SUSPEND_PREPARE, NULL);
+	CHECK_EQ(helioz_cpu_oc_own_limit(&pol[1]), 2100000);
+	CHECK_EQ(helioz_cpu_oc_own_limit(&pol[0]), INT_MAX);
+	CHECK_EQ(pol[1].max, 2100000);
+	CHECK_EQ(MHZ(1), 2200);
+	CHECK_EQ(big->park, OC_PARKED);
+	go(1, 0);
+	CHECK_EQ(IDX(1), 1);
+	pm_nb->notifier_call(pm_nb, PM_POST_SUSPEND, NULL);
+	settle();
+	CHECK_EQ(helioz_cpu_oc_own_limit(&pol[1]), INT_MAX);
+	CHECK_EQ(pol[1].max, 2500000);
+	go(1, 0);
+	CHECK_EQ(MHZ(1), 2500);
+	CHECK_EQ(violations, 0);
+
+	/* back to stock, still with the limits ignored */
+	go(1, 4);
+	CHECK_EQ(set(&param_big_khz, "0"), 0);
+	CHECK_EQ(MHZ(1), 2200);
+	CHECK_EQ(row0_limit[1], 2100000);
+	CHECK_EQ(pol[1].max, 2200000);
+
+	/* the limits count again: the low one is back */
+	helioz_no_freq_limits = false;
+	settle();
+	CHECK_EQ(pol[1].max, 1200000);
+	CHECK(strstr(status(), "these requests are ignored") == NULL);
+
+	down_write(&pol[1].rwsem);
+	freq_qos_remove_request(&battery_req);
+	up_write(&pol[1].rwsem);
+	settle();
+	CHECK_EQ(pol[1].max, 2200000);
+	CHECK_EQ(qos_count(&pol[1]), 1);
+	CHECK_EQ(violations, 0);
+}
+
 /* Values from boot are not looked at when they go in; the watch does that. */
 static void test_bootlimit(void)
 {
@@ -2076,6 +2169,8 @@ int main(int argc, char **argv)
 		test_limit();
 	else if (!strcmp(t, "bootlimit"))
 		test_bootlimit();
+	else if (!strcmp(t, "nolimits"))
+		test_nolimits();
 	else if (!strcmp(t, "ceiling"))
 		test_ceiling();
 	else if (!strcmp(t, "nodomain"))

@@ -12,6 +12,7 @@ set -e
 
 here=$(cd "$(dirname "$0")" && pwd)
 src="${here}/../../kernel-5.10/drivers/cpufreq"
+limits_h="${here}/../../kernel-5.10/include/linux/helioz_limits.h"
 defconfig="${here}/../../kernel-5.10/arch/arm64/configs/a17_defconfig"
 verbose=""
 [ "${1:-}" = "-v" ] && verbose="verbose"
@@ -20,11 +21,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "${tmp}"' EXIT
 
 # mock.h stands in for the kernel headers, so the ones the file includes
-# only have to exist.
-sed -n 's/^#include <\(.*\)>$/\1/p' "${src}/helioz_cpu_oc.c" | while read -r header; do
+# only have to exist. One is the real one: linux/helioz_limits.h, through
+# which cpufreq asks this file for its own limit.
+sed -n 's/^#include <\(.*\)>$/\1/p' "${src}/helioz_cpu_oc.c" "${limits_h}" | while read -r header; do
 	mkdir -p "${tmp}/inc/$(dirname "${header}")"
 	: > "${tmp}/inc/${header}"
 done
+cp "${limits_h}" "${tmp}/inc/linux/helioz_limits.h"
 
 # $1: name of the program, $2: the values of Kconfig, then compiler options.
 compile() {
@@ -34,7 +37,8 @@ compile() {
 	# shellcheck disable=SC2086
 	gcc -O1 -g -Wall -Wno-unused-function -Wno-unused-variable -Wno-format "$@" \
 		-include "${here}/mock.h" -I"${tmp}/inc" -I"${src}" \
-		-DKBUILD_MODNAME='"helioz_cpu_oc"' ${values} \
+		-DKBUILD_MODNAME='"helioz_cpu_oc"' -DCONFIG_HELIOZ_CPU_OC -DCONFIG_HELIOZ_LIMITS \
+		${values} \
 		-o "${tmp}/${program}" "${here}/test.c"
 }
 
@@ -54,7 +58,7 @@ build test "-DCONFIG_HELIOZ_CPU_OC_LITTLE_MAX_KHZ=2800000 \
 	-DCONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV=100000"
 
 rc=0
-for scenario in runtime boot early limit bootlimit ceiling nodomain wrongdriver badvolt; do
+for scenario in runtime boot early limit bootlimit nolimits ceiling nodomain wrongdriver badvolt; do
 	"${tmp}/test" "${scenario}" ${verbose} || rc=1
 done
 

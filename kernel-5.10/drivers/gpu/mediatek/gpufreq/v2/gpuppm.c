@@ -49,7 +49,8 @@ unsigned int g_gpueb_support;
 
 #define GPUPPM_THERMAL_CEIL_DEFAULT_MC	(85000)
 #define GPUPPM_THERMAL_CEIL_MIN_MC	(60000)
-#define GPUPPM_THERMAL_CEIL_MAX_MC	(95000)
+/* 3.5 C below the reset by the sensor hardware (113.5 C, soc_temp_lvts.c) */
+#define GPUPPM_THERMAL_CEIL_MAX_MC	(110000)
 #define GPUPPM_THERMAL_HYST_MC		(2000)
 #define GPUPPM_THERMAL_POLL_MS		(500)
 
@@ -257,7 +258,7 @@ static const struct kernel_param_ops gpuppm_thermal_ceiling_ops = {
 module_param_cb(thermal_ceiling_mc, &gpuppm_thermal_ceiling_ops,
 	&g_gpu_thermal_ceiling_mc, 0644);
 MODULE_PARM_DESC(thermal_ceiling_mc,
-	"SoC temp ceiling in mC before GPU thermal limits apply (0=stock, 60000..95000, default 85000)");
+	"SoC temp ceiling in mC before GPU thermal limits apply (0=stock, 60000..110000, default 85000)");
 
 static void __gpuppm_sort_limit(enum gpufreq_target target)
 {

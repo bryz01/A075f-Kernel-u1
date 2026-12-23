@@ -58,6 +58,7 @@
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
+#include <linux/helioz_limits.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
@@ -734,6 +735,23 @@ static void oc_release(struct oc_dom *d, struct cpufreq_policy *policy)
 		freq_qos_remove_request(&d->cap);
 	if (policy)
 		refresh_frequency_limits(policy);
+}
+
+/*
+ * helioz_limits.c can have cpufreq ignore the requests for a lower maximum
+ * frequency. @cap is not one of them: the row it keeps the domain off is
+ * being rewritten, or is not to be used over a suspend. cpufreq_set_policy()
+ * asks for it here, with policy->rwsem held as it is wherever @cap changes.
+ */
+s32 helioz_cpu_oc_own_limit(struct cpufreq_policy *policy)
+{
+	struct oc_dom *d;
+
+	for_each_oc_dom(d)
+		if (READ_ONCE(d->cap.qos) == &policy->constraints)
+			return READ_ONCE(d->cap.pnode.prio);
+
+	return FREQ_QOS_MAX_DEFAULT_VALUE;
 }
 
 /* Take the domain to @row and see it arrive there; for oc_time_loop(). */
@@ -1760,6 +1778,9 @@ static int oc_status_get(char *buf, const struct kernel_param *kp)
 				       "  highest frequency allowed: scaling_max_freq says %d kHz, all requests together %d kHz\n",
 				       policy->max_freq_req->pnode.prio,
 				       freq_qos_read_value(&policy->constraints, FREQ_QOS_MAX));
+			if (helioz_freq_limits_ignored())
+				n += scnprintf(buf + n, PAGE_SIZE - n,
+					       "  note: these requests are ignored, helioz_limits.freq_limits is N\n");
 			if (freq_qos_request_active(&d->cap))
 				n += scnprintf(buf + n, PAGE_SIZE - n,
 					       "  note: this code holds the domain at %u kHz itself, for a suspend\n",

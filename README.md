@@ -19,7 +19,8 @@ RAM model.
 | GPU | Overclock: frequency and voltage of the fastest operating point can be raised at run time; values up to 2.0 GHz and 1.1 V are accepted, which says nothing about what the GPU reaches; stock after boot, see "GPU overclock" | `mtk_gpufreq_mt6789.ko` |
 | CPU | Overclock: the fastest operating point of both clusters can be raised at run time; values up to 3.5 GHz are accepted, which says nothing about what the chip reaches; stock after boot, see "CPU overclock" | kernel image |
 | CPU | Per-bank EEM voltage offset under `/proc/eem`, up to 70 steps (default 0 = stock voltage) | `cpuhvfs.ko` |
-| Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
+| CPU | Limits under load: the temperature the firmware keeps the chip at can be raised from 95 °C to 110 °C at most, and the frequency limits for a weak battery and from programs can be ignored; stock after boot, see "Limits under load" | kernel image |
+| Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor; each can be set up to 110 °C | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
 | Fixes | Leak and error-path fixes in PBM, JATM, FPSGO, EEM/cpufreq debug and a few other drivers | their modules |
 
 Android init may override the VM sysctls after boot.
@@ -934,9 +935,144 @@ The model is built from the driver's own comments and constants. It says
 nothing about what the real PLL, the firmware or the GPU do at 2000 MHz or
 1100 mV.
 
+## Limits under load
+
+Several things slow this phone down under full load, and they have little
+to do with each other. The kernel image contains two switches
+(`CONFIG_HELIOZ_LIMITS`, `kernel-5.10/drivers/cpufreq/helioz_limits.c`) that
+take most of them out of the way. They work with the stock modules: nothing
+has to be installed besides the kernel image. **After boot both are at
+stock, and none of this has run on a phone.**
+
+| What slows the CPU down | Who does it | Switch |
+|---|---|---|
+| Heat: the hottest sensor is kept at a target temperature, 95 °C as shipped | the MCUPM firmware | `ttj_mc` |
+| Heat: a lower target or a power budget, written while the phone runs | the heat service of the vendor, through `thermal_interface.ko`; whether it does so on this phone shows in `status` | `ttj_mc` |
+| Heat: the GPU is slowed down from 85 °C at one of its sensors | thermal zone `gpu2` of the kernel | `ttj_mc` |
+| Battery at 15 % or less | `mtk_pbm.ko` | `freq_limits` |
+| Battery voltage low, or too much current drawn from it | `mtk_cpu_power_throttling.ko` | `freq_limits` |
+| Power saving, a game or heat service that writes `scaling_max_freq` | programs | `freq_limits` |
+| Reset at 113.5 °C | the sensor hardware, set up by `soc_temp_lvts.ko` | none, it stays |
+| Power-off at 113.5 °C | critical trip point of the thermal zone `soc_max` | none, it stays |
+
+    # cd /sys/module/helioz_limits/parameters
+    # echo 105000 > ttj_mc       # the chip may reach 105 °C; 0 is stock
+    # echo N > freq_limits       # no frequency limits; Y is stock
+    # cat status
+
+### Heat: `ttj_mc`
+
+On this SoC the kernel does not slow the CPUs down when they get hot. The
+firmware does, and its target is a number in a memory it shares with the
+kernel. `ttj_mc` is the lowest target the firmware is left with, in
+thousandths of a degree, from 60000 to 110000. While it is set, the kernel
+looks every 50 ms while the chip is above 70 °C, and every second below:
+
+* A target below `ttj_mc` is replaced by `ttj_mc`. A higher one stays.
+* A power budget is replaced by what was there before the heat service
+  started, which is no budget. `echo N > hold_budget` leaves the budgets to
+  the heat service.
+* Trip points of the SoC sensors below `ttj_mc` are moved up to it; on this
+  phone that is the 85 °C of the GPU.
+
+`echo 0 > ttj_mc` gives every one of them back the value that somebody else
+wrote last.
+
+### Why 110 °C and not more
+
+At 113.5 °C the sensor hardware resets the SoC. It does that by itself,
+also when the kernel hangs, and the kernel powers the phone off at the same
+temperature if it sees it first. The firmware does not hold a target
+exactly: it slows the chip down when the target is reached, and the
+temperature goes past it for a moment. 110 °C leaves 3.5 °C for that.
+
+A target of 115 °C would lie above the reset: the phone would restart under
+load before it got there. It could only be had by moving the reset as well.
+MediaTek's driver puts it at 113.5 °C for this chip and at 116.5 to 118.5 °C
+for others, and it is the one protection that still works when the kernel
+hangs, so this code does not write it, and a critical trip point is never
+touched. `CONFIG_HELIOZ_LIMITS_TTJ_MAX_MC` can lower the 110 °C, not raise
+them.
+
+### Frequency limits: `freq_limits`
+
+Drivers and programs ask the kernel for a lower maximum frequency. With
+`freq_limits` at N the kernel takes its maximum from none of them. The
+requests stay where they are and count again with Y. A value in
+`scaling_max_freq` is one of these requests: it is ignored too.
+
+### What it costs
+
+* A chip at 110 °C wears out faster than one at 95 °C, and it is not known
+  how much. The phone and its battery get hotter with it: the heat service
+  lowers the target to keep the case cool, and `ttj_mc` overrules that.
+* The limits for a weak battery keep its voltage up. Without them a phone
+  with a low, cold or old battery can switch off under full load.
+* More heat is not more speed in every case. Whether a benchmark gains
+  anything has not been measured.
+
+### What `status` shows
+
+    heat: the firmware gets a target of 110000 mC or more (ttj_mc)
+      target of the firmware in mC, cpu/gpu/apu: 110000 110000 110000; before the heat service started: 95000 95000 95000
+        cpu: replaced 2 times, last 1 s ago, it was 75000
+      power budget, cpu/gpu/apu: unset unset unset; before the heat service started: unset unset unset
+        cpu: replaced 1 time, last 1 s ago, it was 3000
+      trip point 0 of gpu2: 110000 mC, was 85000 mC
+      hottest sensor now, in mC: little 91000 big 93000 gpu 90000; highest since ttj_mc was set: 93000
+      the firmware holds little at row 3, 1500000 kHz
+      the firmware does not hold big back
+    frequency limits: ignored (freq_limits is N)
+      cpu 0-5: nobody asks for less than 2000000 kHz
+      cpu 6-7: 900000 kHz at most is asked for, cpufreq goes up to 2200000 kHz
+    ttj_mc takes 60000 to 110000 mC. Not touched: the hardware reset at 113500 mC, the power-off of the kernel at 113500 mC
+
+The numbers are an example. `replaced` counts how often the heat service
+wrote a lower value. `the firmware holds ... at row` is the firmware's own
+word for a limit that is in force.
+
+**What only the phone can tell:** whether the firmware follows a target
+above 95 °C. If `the firmware holds` shows a row while the hottest sensor is
+well below `ttj_mc` and nothing is replaced, the firmware has a limit of its
+own that this code does not reach. The same goes for the budget: that an
+unset word means "no budget" to the firmware is read from MediaTek's driver,
+not seen.
+
+### What stays
+
+* Cores that `mtk_core_ctl.ko` takes out of use, and CPUs that a program
+  takes offline.
+* The limits on charging, display brightness and the modem when the phone
+  is hot (`charger_cooling.ko`, `backlight_cooling.ko`, `md_cooling_all.ko`).
+* What PBM does to the GPU with a battery at 15 % or less.
+* With the CPU overclock: the limit that code sets itself while it rewrites
+  a row or for a suspend still counts. A battery limit no longer puts the
+  stock row back while `freq_limits` is N.
+
+### From boot
+
+    CONFIG_HELIOZ_LIMITS_TTJ_BOOT_MC=105000
+    CONFIG_HELIOZ_LIMITS_FREQ_BOOT_OFF=y
+
+in `a17_defconfig`, or `helioz_limits.ttj_mc=105000` and
+`helioz_limits.freq_limits=N` on the kernel command line. Do this only with
+values that have proved themselves at run time: a phone that resets with
+them on the way up needs another kernel to start again.
+
+### Test
+
+    $ tools/helioz_limits_test/run.sh
+
+compiles the file for the PC and runs it against a simulated firmware
+memory, heat service, thermal zones and cpufreq: what is replaced and when,
+that everything goes back with 0, that a critical trip point is never
+written and that no value above 110 °C is taken. It says nothing about what
+the real firmware does with a higher target.
+
 ## Runtime tunables
 
-These exist only when the rebuilt modules are installed. The `cpufreq_limit`
+The switches of the kernel image are in "CPU overclock" and "Limits under
+load". The ones below exist only when the rebuilt modules are installed. The `cpufreq_limit`
 and `/proc/eem` rows belong to `cpufreq_limit.ko` and `cpuhvfs.ko`, which the
 A07 firmware does not have; `swap --add cpuhvfs` adds the second one.
 
@@ -944,9 +1080,9 @@ A07 firmware does not have; `swap --add cpuhvfs` adds the second one.
 |---|---|
 | `/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps` | GPU voltage offset of every row in 6.25 mV steps, -20..32, default 0 (stock); never below 550 mV or above 1100 mV |
 | `/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz`, `oc_uv`, `oc_status` | Frequency and voltage of the fastest GPU row, default 0 (stock), and what they amount to. See "GPU overclock" |
-| `/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc` | SoC temperature in m°C below which the GPU thermal limiters are ignored; 0 = stock behaviour, 60000..95000, default 85000 |
+| `/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc` | SoC temperature in m°C below which the GPU thermal limiters are ignored; 0 = stock behaviour, 60000..110000, default 85000 |
 | `/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc` | Same gate for Samsung's `cpufreq_max_limit`; same range and default |
-| `/sys/module/thermal_interface/parameters/ttj_floor_mc` | Minimum target junction temperature in m°C; 0 = stock, 60000..95000, default 85000 |
+| `/sys/module/thermal_interface/parameters/ttj_floor_mc` | Minimum target junction temperature in m°C; 0 = stock, 60000..110000, default 85000. `ttj_mc` of "Limits under load" does the same from the kernel image, with the stock module |
 | `eem_offset` under `/proc/eem/` | Per-bank CPU EEM voltage offset in 6.25 mV steps, -30..70, default 0 (stock). Write `<bank> <steps>`; by MediaTek's header bank 0 is the little cluster and 1 the big one. A read shows what was written (`req_offset`) and what the firmware holds (`hw_offset`). See "Voltage" |
 | `eem_setclamp` under `/proc/eem/` | Per-bank clamp of the firmware's voltage adjustment; same steps, range and format, default 0 (stock). A read shows `req_clamp` and `hw_clamp` |
 | `eem_cur_volt` under `/proc/eem/` | Read only: asks the firmware to bring its report up to date and prints frequency and voltage code of every row. The `hw_` numbers of the two files above are read from the same report. Whether the firmware keeps them current by itself or only on this request is not known, so read this file first |

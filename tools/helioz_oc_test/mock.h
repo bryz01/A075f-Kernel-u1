@@ -139,6 +139,7 @@ void usleep_range(unsigned long lo, unsigned long hi);
 
 /* frequency limits */
 enum freq_qos_req_type { FREQ_QOS_MIN = 1, FREQ_QOS_MAX };
+#define FREQ_QOS_MAX_DEFAULT_VALUE INT_MAX
 struct plist_node { int prio; };
 struct freq_qos_request;
 struct freq_constraints { struct freq_qos_request *req[16]; };
