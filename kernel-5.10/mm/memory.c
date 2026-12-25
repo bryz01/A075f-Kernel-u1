@@ -74,6 +74,7 @@
 #include <linux/perf_event.h>
 #include <linux/ptrace.h>
 #include <linux/vmalloc.h>
+#include <linux/moduleparam.h>
 #include <trace/hooks/mm.h>
 
 #include <trace/events/kmem.h>
@@ -3642,6 +3643,35 @@ void unmap_mapping_range(struct address_space *mapping,
 EXPORT_SYMBOL(unmap_mapping_range);
 
 /*
+ * HeliosKernel: a page that is read back from swap may come from the CMA
+ * areas, as a zero-filled anonymous page and the page cache already may.
+ * Without this, free pages of the CMA areas do not count for swap-in, and
+ * what a program reclaims there while it waits for memory does not help it.
+ * This phone has 384 MB of CMA, a tenth of its RAM, and under memory
+ * pressure much of what it allocates is for swap-in.
+ *
+ * The Android 13 branch of this kernel version does the same, without a
+ * switch: "ANDROID: cma: allow to use CMA in swap-in path" (3e591c63b137).
+ *
+ * /sys/module/helioz_mm/parameters/swapin_cma, or helioz_mm.swapin_cma= at
+ * boot. N is what the stock kernel does. Pages that are in a CMA area stay
+ * there until they are reclaimed or the owner of the area takes it.
+ */
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "helioz_mm."
+static bool swapin_cma __read_mostly = true;
+module_param(swapin_cma, bool, 0644);
+
+static inline gfp_t swapin_gfp(void)
+{
+	gfp_t gfp = GFP_HIGHUSER_MOVABLE;
+
+	if (READ_ONCE(swapin_cma))
+		gfp |= __GFP_CMA;
+	return gfp;
+}
+
+/*
  * We enter with non-exclusive mmap_lock (to exclude vma changes,
  * but allow concurrent faults), and pte mapped but not yet locked.
  * We return with pte unmapped and unlocked.
@@ -3719,7 +3749,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		if ((data_race(si->flags & SWP_SYNCHRONOUS_IO) || skip_swapcache) &&
 		    __swap_count(entry) == 1) {
 			/* skip swapcache */
-			gfp_t flags = GFP_HIGHUSER_MOVABLE;
+			gfp_t flags = swapin_gfp();
 
 			trace_android_rvh_set_skip_swapcache_flags(&flags);
 			page = alloc_page_vma(flags, vma, vmf->address);
@@ -3759,8 +3789,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 			ret = VM_FAULT_RETRY;
 			goto out;
 		} else {
-			page = swapin_readahead(entry, GFP_HIGHUSER_MOVABLE,
-						vmf);
+			page = swapin_readahead(entry, swapin_gfp(), vmf);
 			swapcache = page;
 		}
 
