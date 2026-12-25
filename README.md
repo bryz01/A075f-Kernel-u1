@@ -10,6 +10,7 @@ RAM model.
 |---|---|---|
 | Root | KernelSU (BakaSU submodule), manual hooks in `fs/` and `kernel/reboot.c` | kernel image |
 | Memory | Boot defaults `vm.swappiness=100`, `vm.page-cluster=0`, `vm.dirty_background_ratio=5`, `vm.dirty_ratio=15` | kernel image |
+| Memory | Pages that come back from swap may use the 384 MB of CMA areas; `kswapd` may run on all eight cores instead of the six slow ones; Samsung's debug dump for a small page cache is off. See "Memory" | kernel image |
 | Overhead | UBSAN bounds checks, KFENCE, in-kernel headers and Samsung's F2FS block-operation debug disabled | kernel image (UBSAN: rebuilt modules too) |
 | Network | TCP BBR as the default congestion control (CUBIC stays available) | kernel image |
 | Crypto | ARMv8 crypto-extension GHASH (GCM) and CCM, arm64-optimised SHA-512, LZ4HC | kernel image |
@@ -23,7 +24,8 @@ RAM model.
 | Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor; each can be set up to 110 °C | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
 | Fixes | Leak and error-path fixes in PBM, JATM, FPSGO, EEM/cpufreq debug and a few other drivers | their modules |
 
-Android init may override the VM sysctls after boot.
+The system can set the VM sysctls again after boot, and One UI does: a phone
+showed `vm.swappiness` 145. See "Memory".
 
 `cpuhvfs.ko`, `cpufreq_limit.ko` and the JATM and FPSGO drivers are not part
 of the A07 firmware, so their rows do not apply to this phone as it is.
@@ -377,6 +379,150 @@ Two more options are pinned because the modules do not build without them:
 * `CONFIG_MTK_APUSYS_DEBUG=y`. MediaTek's `apusys.ko` does not compile with it
   switched off, and it costs nothing at run time because the MT6789 has no APU
   device.
+
+## Memory
+
+Besides the boot defaults in the table at the top, three things in the
+memory management of the kernel image differ from the stock kernel. They
+work with the stock modules.
+
+| Change | After boot | Switch |
+|---|---|---|
+| A page that is read back from swap may be taken from the CMA areas | on | `/sys/module/helioz_mm/parameters/swapin_cma`, `Y` or `N` |
+| `kswapd`, the thread that frees memory in the background, may run on all eight cores | all eight | `CONFIG_KSWAPD_CPU`; at run time with `taskset`, see below |
+| Samsung's dump of the memory state while the page cache is small | off | `/sys/module/helioz_mm/parameters/lowfile_dump`, `Y` or `N` |
+
+`N` for the first and `Y` for the third is what the stock kernel does. Both
+can be given at boot too, as `helioz_mm.swapin_cma=0` and
+`helioz_mm.lowfile_dump=1`.
+
+**None of this has run on a phone.** The kernel builds, and the stock
+modules load into it by the check of `tools/vendor_modules.py`. What the
+changes do to a day of use is not measured; `tools/memreport.sh`, below,
+is for that.
+
+### The numbers behind it
+
+A Galaxy A07 with 4 GB, One UI and RAM Plus at 4 GB showed this after about
+a day of use, when it had become slow. Which kernel it ran is not known;
+the stock one and this one before these changes do the same here.
+
+| | |
+|---|---|
+| zram | 8 GB large, 3.2 GB of it in use |
+| Swapped out and in since boot | 274 GB and 250 GB |
+| Times a program had to wait and free memory itself (`allocstall`) | 592,441; 417,267 of them for pages of programs, the rest for the kernel and its drivers |
+| Share of that work in all scanning for memory | 11 %; the rest is `kswapd` |
+| Memory pressure over 10 s (`/proc/pressure/memory`) | some 26 %, full 11 % |
+
+So the phone lives in swap, the background thread does not keep up, and
+programs stall.
+
+### Swap-in and the CMA areas
+
+384 MB of the RAM are CMA areas: 64 MB from the boot arguments and 320 MB
+that the stock device tree keeps for MediaTek's secure memory (protected
+video, wireless display, the trusted UI). Until an owner wants such an
+area, its pages are lent out, but in this kernel version only for
+zero-filled pages of programs, the page cache (Samsung's addition) and
+zram. A page that is read back from swap is none of these. For it the free
+pages of the CMA areas do not count, and the page cache that a waiting
+program drops there does not help that program. The phone above read
+65 million pages back from swap.
+
+Google changed this for the Android 13 branch of the same kernel version:
+"ANDROID: cma: allow to use CMA in swap-in path" (`3e591c63b137` in
+`android13-5.10`), written for swap-in that fails while plenty of CMA is
+free. The Android 12 branch, which this kernel is from, never got it. Here
+it is, with a switch.
+
+The price: when the owner takes its area, the pages in it are moved away,
+and there can now be more of them, so that can take longer. That is the
+case for zero-filled pages already. With `N`, no new page from swap goes to
+a CMA area; those that are there stay until they are reclaimed or moved.
+
+### kswapd on all cores
+
+`CONFIG_KSWAPD_CPU` is a mask of the cores `kswapd` may use. Its default is
+`0x3F`, the six Cortex-A55, and Samsung's configuration for this phone does
+not set it. Most of what the thread does here is compressing pages for
+zram, which a Cortex-A55 does more slowly than a Cortex-A76, and what it
+does not free in time, programs free themselves while they wait.
+`a17_defconfig` sets `0xFF`, all eight cores. Where the thread runs is then
+up to the scheduler. Energy-aware scheduling should keep it on a slow core
+while it has little to do; that is not verified on this phone.
+
+Samsung's kernel sources for the Galaxy A14 5G, which also has two fast and
+six slow cores, went the same way: the copies on GitHub have `0x3F` in the
+release for Android 13 and `CONFIG_KSWAPD_CPU=0`, no limit, in the one for
+firmware A146BXXUEDZG6.
+
+The price is power, and that `kswapd` shares the fast cores with the app in
+front. To see the cores and to set Samsung's mask until the next boot:
+
+    # grep Cpus_allowed_list /proc/$(pidof kswapd0)/status
+    # taskset -p 3f $(pidof kswapd0)
+
+With `ff` the second command gives the stock kernel the behaviour of this
+one, which is a way to try it before flashing.
+
+### The dump for a small page cache
+
+`mm/sec_mm/lowfile_detect.c` prints the memory state and one line for every
+process when the page cache is below 300 MB, at most once in 10 s. It does
+that inside memory reclaim, so `kswapd` or a waiting program does the
+printing, at the moment the phone is short of memory. It is debug output
+for the maker; `lowfile_dump` brings it back. The same dump at a kernel
+panic is unchanged.
+
+The line `alloc stall: ...`, which Samsung's code prints for an allocation
+that used more than 256 ms of processor time, has two more numbers at its
+end: the free memory and how much of it is in the CMA areas.
+
+### What the kernel does not decide
+
+* The size of zram, and when apps are ended. One UI sets the size, and RAM
+  Plus adds to it: the phone above had 8 GB. Android's `lmkd` ends apps
+  "because swap is low" when less than a share of that size is free. The
+  properties of the phone name 20 % (`ro.lmk.swap_free_low_percentage`) and
+  25 % and 35 % (Samsung's `ro.slmk.*`); with 8 GB that is 5.2 to 6.4 GB in
+  swap, and the phone was slow with 3.2 GB. Another pair of properties
+  (`sys.lmk.slmk_16up_*`) points to 1.9 GB. Which of these Samsung's
+  `lmkd` applies cannot be told from outside; its source is not public.
+  RAM Plus is the one setting of this kind a user has: at its smallest
+  size or off (Settings, Device care, Memory) the rules that are shares
+  work earlier, fewer apps stay in the background, and less is swapped.
+  `cat /proc/swaps` shows the size after the restart.
+* `vm.swappiness` and `vm.extra_free_kbytes`. One UI writes 145 and 74940,
+  whatever the kernel starts with.
+* The stock module `trace_mmstat.ko` collects memory numbers for a trace
+  once a second, also when nobody traces, and walks all processes for it.
+  This stops it until the next boot:
+
+      # for f in meminfo vmstat buddyinfo proc; do echo 0 > /sys/module/trace_mmstat/parameters/${f}_switch; done
+
+### Looking at the result
+
+`tools/memreport.sh` prints the memory state as text: a summary, then the
+numbers it is made from. Copy it to the phone and run it in a root shell,
+once after a restart and an hour of use, and once when the phone has been
+in use for a day:
+
+    # sh /sdcard/Download/memreport.sh > /sdcard/Download/memreport.txt
+
+The summary has the numbers of the table above, also per hour of uptime,
+which is what to compare between two kernels or two settings: the waits
+for memory, the share of reclaim that programs did themselves, and the
+time stalled. It also shows how much RAM zram holds and what the largest
+programs are. The script only reads. The report contains the names of the
+programs that use the most memory and of those `lmkd` ended last, which is
+worth knowing before it is passed on.
+
+`tools/memreport_test/run.sh` runs the script on the PC against a made-up
+`/proc` and `/sys` with the counters of the phone above and compares the
+summary with numbers worked out by hand. With the build tools of "Build"
+in place it also runs it with toybox and one-true-awk, the tools of
+Android, and with `mksh`, the shell of Android, when that is installed.
 
 ## CPU overclock
 
@@ -1071,8 +1217,9 @@ the real firmware does with a higher target.
 
 ## Runtime tunables
 
-The switches of the kernel image are in "CPU overclock" and "Limits under
-load". The ones below exist only when the rebuilt modules are installed. The `cpufreq_limit`
+The switches of the kernel image are in "Memory", "CPU overclock" and
+"Limits under load". The ones below exist only when the rebuilt modules are
+installed. The `cpufreq_limit`
 and `/proc/eem` rows belong to `cpufreq_limit.ko` and `cpuhvfs.ko`, which the
 A07 firmware does not have; `swap --add cpuhvfs` adds the second one.
 
