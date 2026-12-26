@@ -25,7 +25,9 @@ RAM model.
 | Fixes | Leak and error-path fixes in PBM, JATM, FPSGO, EEM/cpufreq debug and a few other drivers | their modules |
 
 The system can set the VM sysctls again after boot, and One UI does: a phone
-showed `vm.swappiness` 145. See "Memory".
+showed `vm.swappiness` at 145 and, after another start, at 130, and both
+dirty ratios at 0, which is what they read once a limit in bytes is written
+in their place. See "Memory".
 
 `cpuhvfs.ko`, `cpufreq_limit.ko` and the JATM and FPSGO drivers are not part
 of the A07 firmware, so their rows do not apply to this phone as it is.
@@ -584,7 +586,9 @@ a machine.
   size after the restart.
 * `vm.swappiness` and `vm.extra_free_kbytes`. One UI writes them, whatever
   the kernel starts with: 145 and 74940 at the first look, 130 and 74940 at
-  the second.
+  the second. The two dirty ratios read 0 at the second look: a limit in
+  bytes had been written to `vm.dirty_bytes` and `vm.dirty_background_bytes`
+  in their place, which the report shows as well now.
 * The size of the CMA areas. It comes from the device tree, see above.
 * A program that empties the page cache. `drop_pagecache` in `/proc/vmstat`
   counts how often one wrote to `/proc/sys/vm/drop_caches`: three times in
