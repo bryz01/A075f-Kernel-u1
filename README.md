@@ -479,6 +479,41 @@ The line `alloc stall: ...`, which Samsung's code prints for an allocation
 that used more than 256 ms of processor time, has two more numbers at its
 end: the free memory and how much of it is in the CMA areas.
 
+### Where the kernel's own memory goes
+
+What has a fixed size, and what it would take to make it smaller:
+
+| What | Size | To make it smaller |
+|---|---|---|
+| The kernel image (`Image`) | 27.5 MB | Little can go: see "Changing the configuration" |
+| The 362 stock modules that a normal boot loads | about 24 MB; those named after debugging, dumps and traces are 2 MB of it | Other `vendor_boot` and `vendor_dlkm` images |
+| The tables for the size of zram | 8.75 MB for each GB: 70 MB for 8 GB | A smaller zram: RAM Plus |
+
+The first two are about 50 MB together, and what could be cut from them is
+a few MB. The third is the one worth having. The stock `zram.ko` sets aside
+32 bytes for every 4 KB of its size at the moment the size is set, used or
+not (its `disksize_store()` multiplies the number of pages by 32), and the
+swap code another 3 bytes. With RAM Plus at 4 GB that is 70 MB before a
+single page is stored; with half the size it is 35 MB.
+
+The rest of the kernel's memory depends on what runs: slab caches, a 16 KB
+stack for every thread, page tables. And some RAM never reaches Linux,
+because the bootloader keeps it for the modem and other firmware.
+`tools/memreport.sh` shows all of these on the phone, the last one from
+Samsung's `/proc/memsize/reserved`.
+
+### Not done: the multi-gen LRU
+
+Google's newer page reclaim exists for the Android 13 branch of this kernel
+version. It adds about a kilobyte to `struct lruvec` and fields to `struct
+mm_struct` and `struct mem_cgroup`, all of which the stock modules were
+compiled against. The Android 12 interface has no room reserved in `lruvec`
+and 8 bytes in `mm_struct`, so the code would have to be rebuilt around
+that, not copied, and tried on a phone at every step. Samsung compiles it
+into its 5.15 kernels for the Galaxy A14 5G and S23 and leaves it switched
+off there (`CONFIG_LRU_GEN_ENABLED` is not set in the copies of those
+sources on GitHub).
+
 ### What the kernel does not decide
 
 * The size of zram, and when apps are ended. One UI sets the size, and RAM
@@ -492,7 +527,8 @@ end: the free memory and how much of it is in the CMA areas.
   RAM Plus is the one setting of this kind a user has: at its smallest
   size or off (Settings, Device care, Memory) the rules that are shares
   work earlier, fewer apps stay in the background, and less is swapped.
-  `cat /proc/swaps` shows the size after the restart.
+  The tables of the table above shrink with it. `cat /proc/swaps` shows the
+  size after the restart.
 * `vm.swappiness` and `vm.extra_free_kbytes`. One UI writes 145 and 74940,
   whatever the kernel starts with.
 * The stock module `trace_mmstat.ko` collects memory numbers for a trace
@@ -514,9 +550,11 @@ The summary has the numbers of the table above, also per hour of uptime,
 which is what to compare between two kernels or two settings: the waits
 for memory, the share of reclaim that programs did themselves, and the
 time stalled. It also shows how much RAM zram holds and what the largest
-programs are. The script only reads. The report contains the names of the
-programs that use the most memory and of those `lmkd` ended last, which is
-worth knowing before it is passed on.
+programs are, and for the kernel's side: what is reserved before Linux
+starts, the slab caches, the modules, who holds vmalloc memory, the trace
+buffers and the boot arguments about memory. The script only reads. The
+report contains the names of the programs that use the most memory and of
+those `lmkd` ended last, which is worth knowing before it is passed on.
 
 `tools/memreport_test/run.sh` runs the script on the PC against a made-up
 `/proc` and `/sys` with the counters of the phone above and compares the
