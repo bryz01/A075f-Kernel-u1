@@ -424,10 +424,11 @@ else
 fi
 
 section "sysctl"
+# A dirty ratio reads 0 while the limit is set in bytes, so both are shown.
 for f in swappiness page-cluster watermark_scale_factor watermark_boost_factor \
 	extra_free_kbytes min_free_kbytes compaction_proactiveness dirty_ratio \
-	dirty_background_ratio vfs_cache_pressure overcommit_memory \
-	mmap_readaround_limit; do
+	dirty_bytes dirty_background_ratio dirty_background_bytes \
+	vfs_cache_pressure overcommit_memory mmap_readaround_limit; do
 	echo "vm.$f = $(cat "$R/proc/sys/vm/$f" 2>/dev/null || echo "not there")"
 done
 
