@@ -10,7 +10,7 @@ RAM model.
 |---|---|---|
 | Root | KernelSU (BakaSU submodule), manual hooks in `fs/` and `kernel/reboot.c` | kernel image |
 | Memory | Boot defaults `vm.swappiness=100`, `vm.page-cluster=0`, `vm.dirty_background_ratio=5`, `vm.dirty_ratio=15` | kernel image |
-| Memory | Pages that come back from swap may use the 384 MB of CMA areas; `kswapd` may run on all eight cores instead of the six slow ones; Samsung's debug dump for a small page cache is off. See "Memory" | kernel image |
+| Memory | Pages that come back from swap may use the CMA areas; `kswapd` may run on all eight cores instead of the six slow ones; Samsung's debug dump for a small page cache is off; the buffer for kernel traces is 64 KB for each core instead of 1.4 MB. See "Memory" | kernel image |
 | Overhead | UBSAN bounds checks, KFENCE, in-kernel headers and Samsung's F2FS block-operation debug disabled | kernel image (UBSAN: rebuilt modules too) |
 | Network | TCP BBR as the default congestion control (CUBIC stays available) | kernel image |
 | Crypto | ARMv8 crypto-extension GHASH (GCM) and CCM, arm64-optimised SHA-512, LZ4HC | kernel image |
@@ -382,7 +382,7 @@ Two more options are pinned because the modules do not build without them:
 
 ## Memory
 
-Besides the boot defaults in the table at the top, three things in the
+Besides the boot defaults in the table at the top, four things in the
 memory management of the kernel image differ from the stock kernel. They
 work with the stock modules.
 
@@ -391,44 +391,64 @@ work with the stock modules.
 | A page that is read back from swap may be taken from the CMA areas | on | `/sys/module/helioz_mm/parameters/swapin_cma`, `Y` or `N` |
 | `kswapd`, the thread that frees memory in the background, may run on all eight cores | all eight | `CONFIG_KSWAPD_CPU`; at run time with `taskset`, see below |
 | Samsung's dump of the memory state while the page cache is small | off | `/sys/module/helioz_mm/parameters/lowfile_dump`, `Y` or `N` |
+| The buffer for kernel traces, once something uses it | 64 KB for each core; the stock kernel takes 1.4 MB | `trace_buf_size=` in `CONFIG_CMDLINE`; at run time `/sys/kernel/tracing/buffer_size_kb` |
 
 `N` for the first and `Y` for the third is what the stock kernel does. Both
 can be given at boot too, as `helioz_mm.swapin_cma=0` and
 `helioz_mm.lowfile_dump=1`.
 
-**None of this has run on a phone.** The kernel builds, and the stock
-modules load into it by the check of `tools/vendor_modules.py`. What the
-changes do to a day of use is not measured; `tools/memreport.sh`, below,
-is for that.
+The first three have run on a phone: a report of `tools/memreport.sh`,
+below, shows this kernel with `swapin_cma` at `Y`, `lowfile_dump` at `N` and
+`kswapd` allowed on all eight cores. What each of them does to a day of use
+is not measured; the two looks at the phone below differ in more than the
+kernel. **The size of the trace buffer has not run on a phone.**
 
 ### The numbers behind it
 
-A Galaxy A07 with 4 GB, One UI and RAM Plus at 4 GB showed this after about
-a day of use, when it had become slow. Which kernel it ran is not known;
-the stock one and this one before these changes do the same here.
+Two looks at one Galaxy A07 with 4 GB. The first is from logs that were
+taken when the phone had become slow, after about a day of use. Which
+kernel ran is not known, and the uptime no more exactly than that; the
+stock kernel and this one before these changes do the same here. The second
+is a report of `tools/memreport.sh`, below, 73 minutes after a restart, with
+this kernel and with RAM Plus switched off. The phone then ran the One UI of
+another Samsung phone as a port (Android 17), not Samsung's firmware for
+the A07; whether it did at the first look is not recorded.
 
-| | |
-|---|---|
-| zram | 8 GB large, 3.2 GB of it in use |
-| Swapped out and in since boot | 274 GB and 250 GB |
-| Times a program had to wait and free memory itself (`allocstall`) | 592,441; 417,267 of them for pages of programs, the rest for the kernel and its drivers |
-| Share of that work in all scanning for memory | 11 %; the rest is `kswapd` |
-| Memory pressure over 10 s (`/proc/pressure/memory`) | some 26 %, full 11 % |
+| | Slow, after about a day | 73 minutes after a restart |
+|---|---|---|
+| RAM Plus | 4 GB | off |
+| zram | 8 GB large, 3.2 GB of it in use | 4 GB large, 1.4 GB of it in use |
+| Swapped out and in since boot | 274 GB and 250 GB | 10.8 GB and 5.7 GB; in an hour 8.9 GB and 4.7 GB |
+| Times a program had to wait and free memory itself (`allocstall`) | 592,441, which is 2,160 for each GB swapped out; 417,267 of them for pages of programs, the rest for the kernel and its drivers | 3,171, which is 290 for each GB swapped out and 2,604 in an hour; 2,479 of them for pages of programs |
+| Share of that work in all scanning for memory | 11.3 %; the rest is `kswapd` | 1.6 % |
+| Memory pressure over 10 s (`/proc/pressure/memory`) | some 26 %, full 11 % | some 0 %, full 0 % |
+| Time since boot in which a program was stalled for memory, some and full | 1,457 s and 879 s | 24 s and 11 s, which is 0.5 % and 0.3 % of the uptime |
 
-So the phone lives in swap, the background thread does not keep up, and
-programs stall.
+At the first look the phone lived in swap, the background thread did not
+keep up, and programs stalled. If its uptime was a day, it swapped out
+11 GB in an hour and programs waited 25,000 times in an hour. The second
+look is better in every row, and it cannot say why: the kernel, RAM Plus
+and the time since the restart all differ, and a phone is at its best in
+its first hour. What it does show is how much such a phone moves when
+nothing is wrong: in an hour 9 GB go to swap, and 7.7 GB of files that
+reclaim had dropped are read from flash a second time
+(`workingset_refault_file`).
 
 ### Swap-in and the CMA areas
 
-384 MB of the RAM are CMA areas: 64 MB from the boot arguments and 320 MB
-that the stock device tree keeps for MediaTek's secure memory (protected
-video, wireless display, the trusted UI). Until an owner wants such an
-area, its pages are lent out, but in this kernel version only for
-zero-filled pages of programs, the page cache (Samsung's addition) and
-zram. A page that is read back from swap is none of these. For it the free
-pages of the CMA areas do not count, and the page cache that a waiting
-program drops there does not help that program. The phone above read
-65 million pages back from swap.
+Part of the RAM is in CMA areas: 64 MB from the boot arguments, and an area
+for MediaTek's secure memory (protected video, wireless display, the
+trusted UI). For that one the device tree in the stock `vendor_boot.img` of
+A075FXXU1AYG5 asks for 320 MB and the one of these sources for 256 MB. The
+phone of the second look had 672 MB, so its CMA areas were 736 MB, a fifth
+of its RAM; which part of the firmware makes it that large is not known.
+
+Until an owner wants such an area, its pages are lent out, but in this
+kernel version only for zero-filled pages of programs, the page cache
+(Samsung's addition) and zram. A page that is read back from swap is none
+of these. For it the free pages of the CMA areas do not count, and the page
+cache that a waiting program drops there does not help that program. Before
+the first look the phone had read 65 million pages back from swap.
 
 Google changed this for the Android 13 branch of the same kernel version:
 "ANDROID: cma: allow to use CMA in swap-in path" (`3e591c63b137` in
@@ -481,26 +501,48 @@ end: the free memory and how much of it is in the CMA areas.
 
 ### Where the kernel's own memory goes
 
-What has a fixed size, and what it would take to make it smaller:
+What the phone of the second look showed, 73 minutes after a restart, and
+what it would take to make each part smaller:
 
 | What | Size | To make it smaller |
 |---|---|---|
-| The kernel image (`Image`) | 27.5 MB | Little can go: see "Changing the configuration" |
-| The 362 stock modules that a normal boot loads | about 24 MB; those named after debugging, dumps and traces are 2 MB of it | Other `vendor_boot` and `vendor_dlkm` images |
-| The tables for the size of zram | 8.75 MB for each GB: 70 MB for 8 GB | A smaller zram: RAM Plus |
+| The code and data of the kernel image | 28 MB | Little can go: see "Changing the configuration" |
+| What the kernel sets up for 4 GB of RAM while it starts | 80 MB; 64 MB of it is an entry of 64 bytes for every 4 KB page | Fixed by the amount of RAM |
+| The 371 modules that were loaded | 37 MB | Other `vendor_boot` and `vendor_dlkm` images |
+| The tables for the size of zram | 8.75 MB for each GB: 35 MB for 4 GB, 70 MB for 8 GB | A smaller zram: RAM Plus |
+| The buffer for kernel traces | 11 MB | Done, see below: 0.6 MB |
+| 3,800 threads | 97 MB: a stack of 16 KB, a shadow call stack of 4 KB and 6 KB of bookkeeping for each | Fewer programs |
+| The page tables of the programs | 110 MB | Fewer programs |
+| The tables of the eBPF programs that Android loads | 51 MB | They come with the system |
+| The other slab caches | 340 MB, half of it for the mappings, files and directories of the programs | Fewer programs |
 
-The first two are about 50 MB together, and what could be cut from them is
-a few MB. The third is the one worth having. The stock `zram.ko` sets aside
-32 bytes for every 4 KB of its size at the moment the size is set, used or
-not (its `disksize_store()` multiplies the number of pages by 32), and the
-swap code another 3 bytes. With RAM Plus at 4 GB that is 70 MB before a
-single page is stored; with half the size it is 35 MB.
+The first five have a fixed size, and the kernel image and the modules
+decide the first and the third. What could be cut from those two is a few
+MB. The lower four follow what the system runs: the kernel holds about
+600 MB there, and none of it is a setting of the kernel.
 
-The rest of the kernel's memory depends on what runs: slab caches, a 16 KB
-stack for every thread, page tables. And some RAM never reaches Linux,
-because the bootloader keeps it for the modem and other firmware.
-`tools/memreport.sh` shows all of these on the phone, the last one from
-Samsung's `/proc/memsize/reserved`.
+The tables of zram: the stock `zram.ko` sets aside 32 bytes for every 4 KB
+of its size at the moment the size is set, used or not (its
+`disksize_store()` multiplies the number of pages by 32), and the swap code
+another 3 bytes. With RAM Plus at 4 GB that is 70 MB before a single page is
+stored. With RAM Plus off the phone showed 32 MB for the first of the two.
+
+The buffer for kernel traces is one page for each core until something
+switches a trace event on. Then it grows to its full size and stays there.
+On the phone that had happened: 1.4 MB for each core, 11 MB in all.
+`CONFIG_CMDLINE` now has `trace_buf_size=64k`, which makes the full size
+64 KB for each core. A program that records a trace, `atrace` or Perfetto,
+sets the size it wants itself. What gets shorter is what the buffer keeps
+while nothing records, which a crash report of the vendor may include. On a
+running phone the same is done, until the next start, by
+
+    # echo 64 > /sys/kernel/tracing/buffer_size_kb
+
+and `tools/memreport.sh` shows the size under "trace buffers".
+
+Some RAM never reaches Linux, because the bootloader keeps it for the modem
+and other firmware: 400 MB on this phone. `tools/memreport.sh` shows all of
+these on the phone, the last one from Samsung's `/proc/memsize/reserved`.
 
 ### Not done: the multi-gen LRU
 
@@ -514,11 +556,22 @@ into its 5.15 kernels for the Galaxy A14 5G and S23 and leaves it switched
 off there (`CONFIG_LRU_GEN_ENABLED` is not set in the copies of those
 sources on GitHub).
 
+### Not done: passing over CMA pages in reclaim
+
+When memory is freed for the kernel itself, a page in a CMA area is of no
+use to it. Linux learned in 2023 to pass over such pages (`5da226dbfce3`,
+"mm: skip CMA pages when they are not available") and unlearned it in 2024,
+for 6.11 (`bfe0857c20c6`): with many CMA pages in a row, reclaim held the
+lock of its lists for a very long time while it passed over them, and
+machines locked up. With a fifth of the RAM in CMA areas this phone is such
+a machine.
+
 ### What the kernel does not decide
 
 * The size of zram, and when apps are ended. One UI sets the size, and RAM
-  Plus adds to it: the phone above had 8 GB. Android's `lmkd` ends apps
-  "because swap is low" when less than a share of that size is free. The
+  Plus adds to it: the phone above had 8 GB with it and 4 GB without.
+  Android's `lmkd` ends apps "because swap is low" when less than a share
+  of that size is free. The
   properties of the phone name 20 % (`ro.lmk.swap_free_low_percentage`) and
   25 % and 35 % (Samsung's `ro.slmk.*`); with 8 GB that is 5.2 to 6.4 GB in
   swap, and the phone was slow with 3.2 GB. Another pair of properties
@@ -529,8 +582,16 @@ sources on GitHub).
   work earlier, fewer apps stay in the background, and less is swapped.
   The tables of the table above shrink with it. `cat /proc/swaps` shows the
   size after the restart.
-* `vm.swappiness` and `vm.extra_free_kbytes`. One UI writes 145 and 74940,
-  whatever the kernel starts with.
+* `vm.swappiness` and `vm.extra_free_kbytes`. One UI writes them, whatever
+  the kernel starts with: 145 and 74940 at the first look, 130 and 74940 at
+  the second.
+* The size of the CMA areas. It comes from the device tree, see above.
+* A program that empties the page cache. `drop_pagecache` in `/proc/vmstat`
+  counts how often one wrote to `/proc/sys/vm/drop_caches`: three times in
+  the 73 minutes of the second look. What it drops has to be read from
+  flash again when it is needed, on top of what reclaim drops. The kernel
+  log names the program, as `<name> (<pid>): drop_caches: 1`, and the
+  report shows these lines.
 * The stock module `trace_mmstat.ko` collects memory numbers for a trace
   once a second, also when nobody traces, and walks all processes for it.
   This stops it until the next boot:
@@ -539,28 +600,42 @@ sources on GitHub).
 
 ### Looking at the result
 
-`tools/memreport.sh` prints the memory state as text: a summary, then the
-numbers it is made from. Copy it to the phone and run it in a root shell,
-once after a restart and an hour of use, and once when the phone has been
-in use for a day:
+`tools/memreport.sh` prints the memory state as text. Copy it to the phone
+and run it in a root shell, once after a restart and an hour of use, and
+once when the phone has been in use for a day:
 
     # sh /sdcard/Download/memreport.sh > /sdcard/Download/memreport.txt
 
-The summary has the numbers of the table above, also per hour of uptime,
-which is what to compare between two kernels or two settings: the waits
-for memory, the share of reclaim that programs did themselves, and the
-time stalled. It also shows how much RAM zram holds and what the largest
-programs are, and for the kernel's side: what is reserved before Linux
-starts, the slab caches, the modules, who holds vmalloc memory, the trace
-buffers and the boot arguments about memory. The script only reads. The
-report contains the names of the programs that use the most memory and of
-those `lmkd` ended last, which is worth knowing before it is passed on.
+The summary comes first. It has the numbers of the table above, also per
+hour of uptime, which is what to compare between two kernels or two
+settings: the waits for memory, the share of reclaim that programs did
+themselves, and the time stalled. It also shows how much RAM zram holds,
+how much of files had to be read a second time, and how the memory that
+the kernel holds is divided.
 
-`tools/memreport_test/run.sh` runs the script on the PC against a made-up
-`/proc` and `/sys` with the counters of the phone above and compares the
-summary with numbers worked out by hand. With the build tools of "Build"
-in place it also runs it with toybox and one-true-awk, the tools of
-Android, and with `mksh`, the shell of Android, when that is installed.
+Below the summary, what changes from hour to hour is at the top: the apps
+that `lmkd` ended, counted by the reason it gave, the lines of the kernel
+log about memory, swap, the counters and the largest programs. The settings
+follow, and what is the same after every start is at the end: the boot
+arguments about memory, the modules, the trace buffers and what is
+reserved before Linux starts. The last line is `== end of the report ==`.
+A report without it lost its end on the way, as the first one from a phone
+did.
+
+The script only reads. The report contains the names of the programs that
+use the most memory and of those `lmkd` ended last, which is worth knowing
+before it is passed on. With debugfs mounted it also shows how much of each
+CMA area its owner has taken. Where debugfs is not mounted, this mounts it
+until the next start:
+
+    # mount -t debugfs debugfs /sys/kernel/debug
+
+`tools/memreport_test/run.sh` runs the script on the PC against two made-up
+copies of `/proc` and `/sys`, one with the counters of the first look above
+and one with the files of the second, and compares the summary with numbers
+worked out by hand. With the build tools of "Build" in place it also runs
+it with toybox and one-true-awk, the tools of Android, and with `mksh`, the
+shell of Android, when that is installed.
 
 ## CPU overclock
 
