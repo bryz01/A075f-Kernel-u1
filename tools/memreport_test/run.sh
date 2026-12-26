@@ -23,6 +23,7 @@ trap 'rm -rf "${tmp}"' EXIT
 
 root="${tmp}/phone"
 mkdir -p "${root}/proc/pressure" "${root}/proc/sys/vm" "${root}/proc/sys/kernel" \
+	"${root}/proc/memsize" "${root}/sys/kernel/tracing/instances/wifi" \
 	"${root}/sys/block/zram0" "${root}/sys/kernel/mm/vmscan" \
 	"${root}/sys/module/helioz_mm/parameters" "${root}/sys/module/zram/parameters" \
 	"${root}/sys/kernel/mm/cma/reserved" "${root}/sys/kernel/dmabuf/buffers/11" \
@@ -40,7 +41,46 @@ SwapTotal:       8388604 kB
 SwapFree:        5057648 kB
 CmaTotal:         393216 kB
 CmaFree:           12288 kB
+Slab:             409600 kB
+SUnreclaim:       204800 kB
+KernelStack:       61440 kB
+PageTables:       102400 kB
+VmallocUsed:      153600 kB
+Percpu:            20480 kB
 END
+cat > "${root}/proc/memsize/reserved" <<'END'
+v2
+0x000000000-0x000000000 0x14000000 (  327680 KB ) xxxxx reusable ssmr-reserved-cma_memory
+0x000000000-0x000000000 0x0c000000 (  196608 KB ) xxxxx unusable ccci
+
+Reserved    :  451584 KB
+ .kernel    :   41984 KB
+  .text     :   20480 KB
+ .unusable  :  409600 KB
+System      : 3742720 KB
+ .common    : 3349504 KB
+ .reusable  :  393216 KB
+Total       : 4194304 KB (  4096.00 MB )
+END
+cat > "${root}/proc/modules" <<'END'
+zram 45056 2 - Live 0x0000000000000000 (O)
+mediatek_drm 2031616 5 mtk_panel, Live 0x0000000000000000 (O)
+pd_dbg_info 1069056 1 tcpc_class, Live 0x0000000000000000 (O)
+END
+# The second kind of line has no memory behind it, the last one no name.
+cat > "${root}/proc/vmallocinfo" <<'END'
+0xffffffc010000000-0xffffffc014001000 67112960 disksize_store+0x94/0x1d0 [zram] pages=16384 vmalloc vpages N0=16384
+0xffffffc014001000-0xffffffc014006000   20480 load_module+0x1a0/0x2000 pages=4 vmalloc N0=4
+0xffffffc014006000-0xffffffc014008000    8192 gic_of_init+0x58/0x280 phys=0x000000000c000000 ioremap
+0xffffffc014008000-0xffffffc01400d000   20480 load_module+0x1a0/0x2000 pages=4 vmalloc N0=4
+0xffffffc01400d000-0xffffffc014010000   12288 pages=2 vmalloc N0=2
+END
+echo "7 (expanded: 11345)" > "${root}/sys/kernel/tracing/buffer_total_size_kb"
+echo "11345" > "${root}/sys/kernel/tracing/instances/wifi/buffer_total_size_kb"
+# Arguments the report shows, and ones it must not: a serial number, and a
+# name that only ends like one of those it shows.
+echo "console=tty0 androidboot.serialno=R58XXXXXXX cma=64M transparent_hugepage=never helioz_mm.swapin_cma=1 loglevel=8 androidboot.em.mem=SECRET1 page_owner=on" \
+	> "${root}/proc/cmdline"
 cat > "${root}/proc/vmstat" <<'END'
 nr_free_pages 22016
 nr_free_cma 3072
@@ -191,6 +231,21 @@ check() {
 	expect "RAM" "${out}" "RAM                  3656 MB, free 86 MB, available 812 MB"
 	expect "CMA areas" "${out}" "CMA areas            384 MB, free 12 MB"
 	expect "page cache" "${out}" "page cache           456 MB"
+	expect "kernel memory" "${out}" "kernel memory        slab 400 MB (200 MB of it cannot be freed), stacks 60 MB, page tables 100 MB, vmalloc 150 MB, per CPU 20 MB"
+	expect "modules in the summary" "${out}" "kernel modules       3, 3 MB"
+	expect "what Linux does not get" "${out}" "not for Linux        441 MB of 4096 MB: the kernel image 41 MB, firmware and hardware 400 MB"
+	expect "list of what is reserved" "${out}" "0x000000000-0x000000000 0x0c000000 (  196608 KB ) xxxxx unusable ccci"
+	expect "modules" "${out}" "3 modules, 3.0 MB"
+	expect "largest module" "${out}" "1984 mediatek_drm"
+	expect "vmalloc in all" "${out}" "65576 in all"
+	expect "vmalloc of zram" "${out}" "65536 disksize_store"
+	expect "vmalloc of the modules" "${out}" "32 load_module"
+	expect "vmalloc without a name" "${out}" "8 (not named)"
+	expect "trace buffer" "${out}" "tracing: 7 (expanded: 11345)"
+	expect "trace buffer of an instance" "${out}" "tracing/instances/wifi: 11345"
+	expect "boot argument" "${out}" "cma=64M"
+	expect "boot argument of this kernel" "${out}" "helioz_mm.swapin_cma=1"
+	expect "boot argument for a debug option" "${out}" "page_owner=on"
 	expect "swap" "${out}" "swap                 3253 MB used of 8192 MB (40 %)"
 	expect "zram" "${out}" "zram                 2304 MB of data in 960 MB of RAM (2.4 : 1), 768 MB more on flash"
 	expect "swapped out and in" "${out}" "swapped out, in      274.1 GB, 249.9 GB since boot; 12.7, 11.6 GB per hour"
@@ -215,7 +270,8 @@ check() {
 	expect "property" "${out}" "[ro.lmk.swap_free_low_percentage]: [20]"
 	expect "count of alloc stall" "${out}" "lines with \"alloc stall\": 2"
 	expect "count of low file" "${out}" "lines with \"low file detected\": 1"
-	if grep -q -e "kworker" -e "ro.unrelated" -e "unrelated line" "${out}"; then
+	if grep -q -e "kworker" -e "ro.unrelated" -e "unrelated line" -e "serialno" \
+		-e "loglevel" -e "SECRET1" -e "gic_of_init" "${out}"; then
 		echo "FAIL  the report holds what it should leave out"
 		rc=1
 	else
@@ -252,8 +308,10 @@ for shell in sh dash bash mksh "busybox sh"; do
 	[ -z "${android}" ] || check "${run}" "${android}" "${shell}, toybox, one-true-awk"
 done
 
-# Nothing of all this is there: the script says so and ends normally.
-mkdir -p "${tmp}/empty" "${tmp}/nobin"
+# Nothing of all this is there, but for boot arguments that the report
+# does not show: the script says so and ends normally.
+mkdir -p "${tmp}/empty/proc" "${tmp}/nobin"
+echo "console=tty0 loglevel=8" > "${tmp}/empty/proc/cmdline"
 out="${tmp}/report.empty"
 if MEMREPORT_ROOT="${tmp}/empty" PATH="${tmp}/nobin:/usr/bin:/bin" sh "${script}" > "${out}" 2> "${out}.err" &&
 		[ ! -s "${out}.err" ]; then
@@ -264,6 +322,8 @@ else
 	rc=1
 fi
 expect "says what is missing" "${out}" "-- /proc/meminfo: not there"
+expect "says that the list of reservations is missing" "${out}" "-- /proc/memsize/reserved: not there"
+expect "says that no boot argument is about memory" "${out}" "none of them is set"
 
 [ "${rc}" = 0 ] && echo "all checks passed"
 exit "${rc}"

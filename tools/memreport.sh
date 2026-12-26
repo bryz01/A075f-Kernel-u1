@@ -68,7 +68,7 @@ show_threads() {
 	done
 }
 
-echo "memreport 1"
+echo "memreport 2"
 date 2>/dev/null
 echo "kernel: $(cat "$R/proc/sys/kernel/osrelease" 2>/dev/null)"
 if have getprop; then
@@ -80,7 +80,8 @@ fi
 section "summary"
 {
 	for f in /proc/uptime /proc/meminfo /proc/vmstat /proc/pressure/memory \
-		/proc/swaps /sys/block/zram0/mm_stat /sys/block/zram0/bd_stat; do
+		/proc/swaps /sys/block/zram0/mm_stat /sys/block/zram0/bd_stat \
+		/proc/memsize/reserved /proc/modules; do
 		echo "@$f"
 		cat "$R$f" 2>/dev/null
 	done
@@ -99,6 +100,11 @@ sec == "/proc/pressure/memory" {
 	}
 }
 sec == "/proc/swaps" && n > 1 { swap_total += $3; swap_used += $4 }
+# The list of what is reserved before Linux starts, which the kernels of
+# Samsung have, ends with sums: "Reserved    : 123 KB", " .kernel    : 45 KB",
+# " .unusable  : 78 KB", "Total       : 4194304 KB ( ... )".
+sec == "/proc/memsize/reserved" && $2 == ":" { rsv[$1] = $3 }
+sec == "/proc/modules" { mods++; mod_bytes += $2 }
 sec == "/sys/block/zram0/mm_stat" { orig = $1; used = $3; seen_mm = 1 }
 sec == "/sys/block/zram0/bd_stat" {
 	# 17 numbers: the zram of this kernel. The fifth is the pages that
@@ -121,7 +127,15 @@ END {
 				mb(m["CmaTotal:"]), mb(m["CmaFree:"])
 		printf "page cache           %s\n",
 			mb(m["Active(file):"] + m["Inactive(file):"])
+		printf "kernel memory        slab %s (%s of it cannot be freed), stacks %s, page tables %s, vmalloc %s, per CPU %s\n",
+			mb(m["Slab:"]), mb(m["SUnreclaim:"]), mb(m["KernelStack:"]),
+			mb(m["PageTables:"]), mb(m["VmallocUsed:"]), mb(m["Percpu:"])
 	}
+	if (mods > 0)
+		printf "kernel modules       %d, %s\n", mods, mb(mod_bytes / 1024)
+	if ("Total" in rsv)
+		printf "not for Linux        %s of %s: the kernel image %s, firmware and hardware %s\n",
+			mb(rsv["Reserved"]), mb(rsv["Total"]), mb(rsv[".kernel"]), mb(rsv[".unusable"])
 	if (swap_total > 0)
 		printf "swap                 %s used of %s (%.0f %%)\n",
 			mb(swap_used), mb(swap_total), 100 * swap_used / swap_total
@@ -174,6 +188,9 @@ END {
 section "memory"
 show /proc/meminfo
 
+section "reserved before Linux starts"
+show /proc/memsize/reserved
+
 section "swap and zram"
 show /proc/swaps
 for f in disksize comp_algorithm backing_dev mm_stat bd_stat writeback_limit \
@@ -201,9 +218,20 @@ fi
 section "sysctl"
 for f in swappiness page-cluster watermark_scale_factor watermark_boost_factor \
 	extra_free_kbytes min_free_kbytes compaction_proactiveness dirty_ratio \
-	dirty_background_ratio vfs_cache_pressure overcommit_memory; do
+	dirty_background_ratio vfs_cache_pressure overcommit_memory \
+	mmap_readaround_limit; do
 	echo "vm.$f = $(cat "$R/proc/sys/vm/$f" 2>/dev/null || echo "not there")"
 done
+
+section "boot arguments about memory"
+if [ -r "$R/proc/cmdline" ]; then
+	# Only these: the rest of the line holds serial numbers.
+	tr ' ' '\n' < "$R/proc/cmdline" |
+		grep -E '^(cma|mem|memmap|vmalloc|page_owner|page_pinner|slub_[a-z_]*|slab_[a-z_]*|kasan[.a-z_]*|init_on_alloc|init_on_free|log_buf_len|kswapd_per_node|transparent_hugepage|cgroup_disable|cgroup\.memory|swapaccount|stack_depot_disable|trace_buf_size|trace_event|helioz_mm\.[a-z_]*|zram\.[a-z_]*)=' ||
+		echo "none of them is set"
+else
+	echo "-- /proc/cmdline: not there"
+fi
 
 section "kernel switches"
 show_dir /sys/kernel/mm/vmscan
@@ -257,6 +285,52 @@ if [ -r "$R/proc/slabinfo" ]; then
 else
 	echo "-- /proc/slabinfo: not there"
 fi
+
+section "kernel modules"
+if [ -r "$R/proc/modules" ]; then
+	awk '{ n++; s += $2 } END { printf "%d modules, %.1f MB\n", n, s / 1048576 }' "$R/proc/modules"
+	echo "the largest (kB):"
+	awk '{ printf "%.0f %s\n", $2 / 1024, $1 }' "$R/proc/modules" | sort -rn | head -n 12
+else
+	echo "-- /proc/modules: not there"
+fi
+
+section "vmalloc: who holds the most (kB)"
+if [ -r "$R/proc/vmallocinfo" ]; then
+	# Only what is backed by pages of RAM, by the function that asked.
+	awk '{
+	pages = 0
+	for (i = 3; i <= NF; i++)
+		if ($i ~ /^pages=/) {
+			split($i, a, "=")
+			pages = a[2]
+		}
+	if (pages == 0)
+		next
+	who = $3
+	if (who ~ /^pages=/)
+		who = "(not named)"
+	sub(/\+0x.*/, "", who)
+	kb[who] += pages * 4
+	total += pages * 4
+}
+END {
+	printf "%.0f in all\n", total
+	for (w in kb)
+		printf "%.0f %s\n", kb[w], w
+}' "$R/proc/vmallocinfo" | sort -rn | head -n 16
+else
+	echo "-- /proc/vmallocinfo: not there"
+fi
+
+section "trace buffers (kB)"
+found=""
+for d in "$R"/sys/kernel/tracing "$R"/sys/kernel/tracing/instances/*; do
+	[ -r "$d/buffer_total_size_kb" ] || continue
+	found=1
+	echo "${d#"$R"/sys/kernel/}: $(cat "$d/buffer_total_size_kb" 2>/dev/null)"
+done
+[ -n "$found" ] || echo "-- /sys/kernel/tracing: not there"
 
 section "graphics buffers (dma-buf)"
 if [ -d "$R/sys/kernel/dmabuf/buffers" ]; then
