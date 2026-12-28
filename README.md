@@ -399,11 +399,12 @@ work with the stock modules.
 can be given at boot too, as `helioz_mm.swapin_cma=0` and
 `helioz_mm.lowfile_dump=1`.
 
-The first three have run on a phone: a report of `tools/memreport.sh`,
-below, shows this kernel with `swapin_cma` at `Y`, `lowfile_dump` at `N` and
-`kswapd` allowed on all eight cores. What each of them does to a day of use
-is not measured; the two looks at the phone below differ in more than the
-kernel. **The size of the trace buffer has not run on a phone.**
+The first three have run on a phone, for up to 41.6 hours: the reports of
+`tools/memreport.sh`, below, show this kernel with `swapin_cma` at `Y`,
+`lowfile_dump` at `N` and `kswapd` allowed on all eight cores. What each of
+them does to a day of use is not measured; the looks at the phone below
+differ in more than the kernel. **The size of the trace buffer has not run
+on a phone.**
 
 ### The numbers behind it
 
@@ -436,14 +437,63 @@ nothing is wrong: in an hour 9 GB go to swap, and 7.7 GB of files that
 reclaim had dropped are read from flash a second time
 (`workingset_refault_file`).
 
+### After a day and a half
+
+A third look at that phone, when it stuttered: 41.6 hours after a restart,
+with the kernel of the second look, RAM Plus off, and a zram that its owner
+had set up again with 3.5 GB and zstd.
+
+| | 73 minutes after a restart | After 41.6 hours |
+|---|---|---|
+| Swap in use | 1.4 GB of 4 GB; lz4 keeps it in 474 MB of RAM | 1.7 GB of 3.5 GB; zstd keeps it in 363 MB |
+| Graphics buffers (dma-buf) | 135 MB in 174 buffers | 492 MB in 587 buffers |
+| Slab, page tables, kernel stacks, vmalloc | 365, 110, 59 and 226 MB | 382, 97, 56 and 227 MB |
+| Swapped out and in for each hour of uptime | 8.9 GB and 4.7 GB | 7.5 GB and 5.1 GB |
+| Files read again for each hour of uptime | 7.7 GB | 9.2 GB; 383 GB in all, of the 515 GB that were read from flash |
+| `allocstall` for each hour of uptime | 2,604 | 12,561 |
+| Share of the programs in all scanning for memory | 1.6 % | 7.4 % |
+| Time stalled, some and full | 0.5 % and 0.3 % of the uptime | 1.1 % and 0.7 % |
+| Programs ended by `lmkd` | not in that report | ten in the 41 seconds before the report |
+| Programs ended by the kernel (`oom_kill`) | none | 5 |
+| A program emptied the page cache (`drop_caches`) | 3 times | 26 times |
+
+The 41.6 hours include the nights, in which a phone moves nothing, so the
+numbers for an hour are too low next to those of the first hour after a
+restart. The script has counted hours awake since then.
+
+What the kernel holds for itself did not grow. Three other things stand
+out, and the kernel image decides none of them:
+
+* `lmkd` ended programs all the time. The four kills in the event log have
+  reason 3, which in Android's `lmkd` is "a watermark is breached and swap
+  is low", and they came with 50 to 51 % of the swap free. Of the limits in
+  the properties only `sys.lmk.slmk_16up_swap_free_low_percentage` fits,
+  53. That is `sys.lmk.slmk_16up_swap_used_threshold_kb`, 1966080, as a
+  share of the size of the swap. So this `lmkd` seems to call swap low
+  when less than 1.9 GB of it are free, whatever its size: with 3.5 GB of
+  zram from 1.7 GB in swap on, with 4 GB from 2.2 GB, with the 8 GB of RAM
+  Plus from 6.3 GB. An hour after a restart this system had 1.4 GB in swap.
+  For three of the four kills `lmkd` went for programs with an
+  `oom_score_adj` of 850 and more, for one of 251 and more. The system and
+  what counts as visible are below that, and by the list of programs in
+  that report they hold most of what is in swap.
+* The graphics buffers grew by 357 MB. Reclaim cannot free them and they
+  cannot be swapped. That report does not say who had them; the script
+  shows it now.
+* A program emptied the page cache 26 times. What it drops is read from
+  flash again, on top of the 383 GB above.
+
 ### Swap-in and the CMA areas
 
 Part of the RAM is in CMA areas: 64 MB from the boot arguments, and an area
 for MediaTek's secure memory (protected video, wireless display, the
 trusted UI). For that one the device tree in the stock `vendor_boot.img` of
 A075FXXU1AYG5 asks for 320 MB and the one of these sources for 256 MB. The
-phone of the second look had 672 MB, so its CMA areas were 736 MB, a fifth
-of its RAM; which part of the firmware makes it that large is not known.
+phone had 672 MB at the second and at the third look, so its CMA areas were
+736 MB, a fifth of its RAM, and at the third look its bootloader and its
+vendor partition were of that firmware. The size must be changed on the
+way to the kernel, by the overlay in the `dtbo` partition or by the
+bootloader; which of the two is not known.
 
 Until an owner wants such an area, its pages are lent out, but in this
 kernel version only for zero-filled pages of programs, the page cache
@@ -573,17 +623,23 @@ a machine.
 * The size of zram, and when apps are ended. One UI sets the size, and RAM
   Plus adds to it: the phone above had 8 GB with it and 4 GB without.
   Android's `lmkd` ends apps "because swap is low" when less than a share
-  of that size is free. The
-  properties of the phone name 20 % (`ro.lmk.swap_free_low_percentage`) and
-  25 % and 35 % (Samsung's `ro.slmk.*`); with 8 GB that is 5.2 to 6.4 GB in
-  swap, and the phone was slow with 3.2 GB. Another pair of properties
-  (`sys.lmk.slmk_16up_*`) points to 1.9 GB. Which of these Samsung's
-  `lmkd` applies cannot be told from outside; its source is not public.
-  RAM Plus is the one setting of this kind a user has: at its smallest
-  size or off (Settings, Device care, Memory) the rules that are shares
-  work earlier, fewer apps stay in the background, and less is swapped.
-  The tables of the table above shrink with it. `cat /proc/swaps` shows the
-  size after the restart.
+  of that size is free. The properties of the phone name 20 %
+  (`ro.lmk.swap_free_low_percentage`), 25 % and 35 % (Samsung's
+  `ro.slmk.*`) and a pair, `sys.lmk.slmk_16up_*`, that comes to 1.9 GB of
+  free swap. The kills of the third look fit only that pair, see "After a
+  day and a half": the size of zram less 1.9 GB is what may go to swap
+  before this `lmkd` ends apps for it. With RAM Plus at 4 GB that is
+  6.3 GB; the phone was slow with 3.2 GB in swap, and `lmkd` had no reason
+  of this kind to end anything. With a zram of 3.5 GB it is 1.7 GB, which
+  the system and what the user keeps running fill, and `lmkd` ends
+  whatever else starts. The source of Samsung's `lmkd` is not public: this
+  is read from its kills, not from its code. `cat /proc/swaps` shows the
+  size. zram needs 8.75 MB of tables for each GB of its size, see above,
+  and with zstd the phone kept 1.7 GB of pages in 363 MB.
+* Graphics buffers. Apps and the system get them from the dma-buf heaps,
+  which are stock modules. They are RAM that reclaim cannot free and that
+  cannot be swapped: 135 MB an hour after a restart, 492 MB at the third
+  look. The report shows which programs have them open.
 * `vm.swappiness` and `vm.extra_free_kbytes`. One UI writes them, whatever
   the kernel starts with: 145 and 74940 at the first look, 130 and 74940 at
   the second. The two dirty ratios read 0 at the second look: a limit in
@@ -592,10 +648,11 @@ a machine.
 * The size of the CMA areas. It comes from the device tree, see above.
 * A program that empties the page cache. `drop_pagecache` in `/proc/vmstat`
   counts how often one wrote to `/proc/sys/vm/drop_caches`: three times in
-  the 73 minutes of the second look. What it drops has to be read from
-  flash again when it is needed, on top of what reclaim drops. The kernel
-  log names the program, as `<name> (<pid>): drop_caches: 1`, and the
-  report shows these lines.
+  the 73 minutes of the second look, 26 times in the 41.6 hours of the
+  third. What it drops has to be read from flash again when it is needed,
+  on top of what reclaim drops. The kernel log names the program, as
+  `<name> (<pid>): drop_caches: 1`, and the report shows these lines while
+  the log still has them; on this phone it loses them within minutes.
 * The stock module `trace_mmstat.ko` collects memory numbers for a trace
   once a second, also when nobody traces, and walks all processes for it.
   This stops it until the next boot:
@@ -610,36 +667,52 @@ once when the phone has been in use for a day:
 
     # sh /sdcard/Download/memreport.sh > /sdcard/Download/memreport.txt
 
-The summary comes first. It has the numbers of the table above, also per
-hour of uptime, which is what to compare between two kernels or two
-settings: the waits for memory, the share of reclaim that programs did
-themselves, and the time stalled. It also shows how much RAM zram holds,
-how much of files had to be read a second time, and how the memory that
-the kernel holds is divided.
+The summary comes first. It has the numbers of the tables above for an
+hour in which the phone was awake, which is what to compare between two
+kernels or two settings: the waits for memory, the share of reclaim that
+programs did themselves, and the time stalled. A report of version 3 or
+older counts hours of uptime, nights included. The summary also shows how
+much RAM zram holds, how much was read from flash and how much of it a
+second time, how many processes and threads were started, and how the
+memory that the kernel holds is divided.
 
-Below the summary, what changes from hour to hour is at the top: the apps
-that `lmkd` ended, counted by the reason it gave, the lines of the kernel
-log about memory, swap, the counters and the largest programs. The settings
-follow, and what is the same after every start is at the end: the boot
-arguments about memory, the modules, the trace buffers and what is
+Below the summary, what changes from hour to hour is at the top:
+
+* The programs that `lmkd` ended, from the event log: how many and in
+  which time, by reason, which ones most often, and for the last ones the
+  `oom_score_adj` and the free swap at that moment. With them the free swap
+  now and what the properties give `lmkd` to compare it with.
+* The lines of the kernel log about memory.
+* The graphics buffers: how many of which size, the programs that have the
+  most of them open, and those that no program has open any more.
+* Swap, the counters, and the 25 largest programs. Each has its part of
+  the pages that it shares with others next to the plain numbers: all apps
+  share the pages of the zygote, in RAM and in swap, and `VmRSS` and
+  `VmSwap` count such a page in full for every one of them.
+
+The settings follow, and what is the same after every start is at the end:
+the boot arguments about memory, the modules, the trace buffers and what is
 reserved before Linux starts. The last line is `== end of the report ==`.
-A report without it lost its end on the way, as the first one from a phone
-did.
+A report without it lost its end on the way, as the reports from the phone
+did so far; `tail -n 1` on the phone shows whether it was whole there.
 
-The script only reads. The report contains the names of the programs that
-use the most memory and of those `lmkd` ended last, which is worth knowing
-before it is passed on. With debugfs mounted it also shows how much of each
-CMA area its owner has taken. Where debugfs is not mounted, this mounts it
-until the next start:
+The script only reads; for the names of the apps that were ended it reads
+the list of packages of Android. The report contains the names of the
+programs that use the most memory and of those `lmkd` ended, which is
+worth knowing before it is passed on. With debugfs mounted it also shows
+how much of each CMA area its owner has taken. Where debugfs is not
+mounted, this mounts it until the next start:
 
     # mount -t debugfs debugfs /sys/kernel/debug
 
-`tools/memreport_test/run.sh` runs the script on the PC against two made-up
-copies of `/proc` and `/sys`, one with the counters of the first look above
-and one with the files of the second, and compares the summary with numbers
-worked out by hand. With the build tools of "Build" in place it also runs
-it with toybox and one-true-awk, the tools of Android, and with `mksh`, the
-shell of Android, when that is installed.
+`tools/memreport_test/run.sh` runs the script on the PC against three
+made-up copies of `/proc` and `/sys`: one with the counters of the first
+look above, and one each with the files of the second and of the third. It
+compares the summary with numbers worked out by hand, and for the third
+copy also what the script makes of the kills in the event log of that
+phone. With the build tools of "Build" in place it also runs it with toybox
+and one-true-awk, the tools of Android, and with `mksh`, the shell of
+Android, when that is installed.
 
 ## CPU overclock
 
