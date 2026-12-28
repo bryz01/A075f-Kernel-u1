@@ -9,10 +9,12 @@
 #
 #   sh /sdcard/Download/memreport.sh > /sdcard/Download/memreport.txt
 #
-# It reads files below /proc and /sys and the output of getprop, logcat and
-# dmesg. It changes nothing. The report names the programs that hold the most
-# memory and the ones the low memory killer ended last. Its last line is
-# "== end of the report ==": a report without it was cut off on the way.
+# It reads files below /proc and /sys, the list of packages of Android
+# (/data/system/packages.list, for the names of the programs that were
+# ended) and the output of getprop, logcat and dmesg. It changes nothing.
+# The report names the programs that hold the most memory and the ones the
+# low memory killer ended. Its last line is "== end of the report ==": a
+# report without it was cut off on the way.
 #
 #   MEMREPORT_ROOT=<dir>  read <dir>/proc and <dir>/sys (tools/memreport_test)
 
@@ -71,7 +73,19 @@ show_threads() {
 	done
 }
 
-echo "memreport 3"
+# The name of the program with this pid: its command line up to the first
+# argument. All three digits for the zero byte and the newline: after "\0"
+# the tr of toybox takes the next backslash for one more digit, and then it
+# is the letter n that becomes a space.
+name_of() {
+	name=""
+	[ -r "$R/proc/$1/cmdline" ] &&
+		name=$(tr '\000\012' '  ' < "$R/proc/$1/cmdline" | cut -d' ' -f1)
+	[ -n "$name" ] || name=$(cat "$R/proc/$1/comm" 2>/dev/null)
+	echo "${name:-?}"
+}
+
+echo "memreport 4"
 date 2>/dev/null
 echo "kernel: $(cat "$R/proc/sys/kernel/osrelease" 2>/dev/null)"
 if have getprop; then
@@ -89,7 +103,7 @@ section "summary"
 	for f in /proc/uptime /proc/meminfo /proc/vmstat /proc/pressure/memory \
 		/proc/swaps /sys/block/zram0/mm_stat /sys/block/zram0/bd_stat \
 		/sys/block/zram0/comp_algorithm /proc/memsize/reserved \
-		/proc/modules /proc/loadavg; do
+		/proc/modules /proc/loadavg /proc/stat; do
 		echo "@$f"
 		cat "$R$f" 2>/dev/null
 	done
@@ -126,6 +140,18 @@ sec == "/proc/modules" { mods++; mod_bytes += $2 }
 # "1.50 1.20 1.00 3/3812 12345": the number after the slash is all threads.
 sec == "/proc/loadavg" { split($4, la, "/"); threads = la[2] }
 sec == "processes" { procs++ }
+# For each processor the 1/100 s it spent in each state: at work for
+# programs, for the kernel, idle and so on. While the phone sleeps none of
+# them counts, so the largest of the sums is the time the phone was awake.
+sec == "/proc/stat" && $1 ~ /^cpu[0-9]+$/ {
+	t = 0
+	for (i = 2; i <= 9; i++)
+		t += $i
+	if (t > awake)
+		awake = t
+}
+# All processes and threads that were started since boot.
+sec == "/proc/stat" && $1 == "processes" { forks = $2 }
 sec == "dmabuf" { dma += $1; dma_n++ }
 sec == "gpu" && $2 ~ /^[0-9]+$/ { gpu_pages = $2; seen_gpu = 1 }
 sec == "/sys/block/zram0/mm_stat" { orig = $1; used = $3; seen_mm = 1 }
@@ -143,8 +169,25 @@ sec == "/sys/block/zram0/bd_stat" {
 		wb = 0
 }
 END {
+	# What happened in an hour: in an hour awake where that is known, a
+	# sleeping phone moves nothing.
 	h = up / 3600
-	if (up > 0)
+	per = "per hour"
+	of = "of the uptime"
+	if (awake > 0) {
+		# Not more than the uptime: the two are read a moment apart.
+		woke = awake / 100
+		if (up > 0 && woke > up)
+			woke = up
+		if (up > 0)
+			printf "uptime               %.1f h, awake %.1f h of them\n", h, woke / 3600
+		else
+			printf "awake                %.1f h\n", woke / 3600
+		up = woke
+		h = up / 3600
+		per = "per hour awake"
+		of = "of the time awake"
+	} else if (up > 0)
 		printf "uptime               %.1f h\n", h
 	if ("MemTotal:" in m) {
 		printf "RAM                  %s, free %s, available %s\n",
@@ -162,6 +205,12 @@ END {
 		printf "kernel modules       %d, %s\n", mods, mb(mod_bytes / 1024)
 	if (procs > 0 && threads > 0)
 		printf "processes, threads   %d, %d (those of the kernel included)\n", procs, threads
+	if (forks > 0) {
+		printf "started since boot   %d processes and threads", forks
+		if (h > 0)
+			printf "; %.0f %s", forks / h, per
+		printf "\n"
+	}
 	if (dma_n > 0 || seen_gpu) {
 		printf "graphics            "
 		sep = " "
@@ -208,8 +257,8 @@ END {
 	if (seen_vmstat) {
 		printf "swapped out, in      %s, %s since boot", gb(v["pswpout"]), gb(v["pswpin"])
 		if (h > 0)
-			printf "; %.1f, %.1f GB per hour", v["pswpout"] * 4 / 1048576 / h,
-				v["pswpin"] * 4 / 1048576 / h
+			printf "; %.1f, %.1f GB %s", v["pswpout"] * 4 / 1048576 / h,
+				v["pswpin"] * 4 / 1048576 / h, per
 		printf "\n"
 		# Pages of files that reclaim dropped from the page cache and
 		# that had to be read from flash again. What a program drops
@@ -217,7 +266,15 @@ END {
 		if ("workingset_refault_file" in v) {
 			printf "files read again     %s since boot", gb(v["workingset_refault_file"])
 			if (h > 0)
-				printf "; %.1f GB per hour", v["workingset_refault_file"] * 4 / 1048576 / h
+				printf "; %.1f GB %s", v["workingset_refault_file"] * 4 / 1048576 / h, per
+			printf "\n"
+		}
+		# All that was read from flash, in kB: programs and files at
+		# their first use, and the ones above again.
+		if ("pgpgin" in v) {
+			printf "read from flash      %.1f GB since boot", v["pgpgin"] / 1048576
+			if (h > 0)
+				printf "; %.1f GB %s", v["pgpgin"] / 1048576 / h, per
 			printf "\n"
 		}
 		if (v["drop_pagecache"] > 0)
@@ -233,7 +290,7 @@ END {
 				100 * v["pgscan_direct"] / scan
 		printf "waits for memory     %.0f", stall
 		if (h > 0)
-			printf "; %.0f per hour", stall / h
+			printf "; %.0f %s", stall / h, per
 		printf "\n"
 		if (v["pgscan_anon"] + v["pgscan_file"] > 0)
 			printf "scanned pages        %.0f %% anonymous, %.0f %% page cache\n",
@@ -246,24 +303,166 @@ END {
 		printf "memory pressure      some %s %%, full %s %% (10 s); %s %%, %s %% (5 min)\n",
 			psi["some.avg10"], psi["full.avg10"], psi["some.avg300"], psi["full.avg300"]
 		if (up > 0)
-			printf "stalled since boot   some %.0f s, full %.0f s; %.1f %%, %.1f %% of the uptime\n",
+			printf "stalled since boot   some %.0f s, full %.0f s; %.1f %%, %.1f %% %s\n",
 				psi["some.total"] / 1e6, psi["full.total"] / 1e6,
-				psi["some.total"] / 1e4 / up, psi["full.total"] / 1e4 / up
+				psi["some.total"] / 1e4 / up, psi["full.total"] / 1e4 / up, of
 	}
 }'
 
 if have logcat; then
 	section "low memory killer"
-	# lmkd writes one line for each program it ends, with the name in
-	# single quotes: Kill <name> (<pid>), uid ..., oom_score_adj ... to
-	# free ...kB rss, ...kB swap; reason: ... The numbers in the reason
-	# differ from kill to kill; the count leaves them out. The last lines
-	# of lmkd follow as they are, for an lmkd that words it differently.
+	# The event log has an entry for each program that lmkd ended:
+	# killinfo: [pid,user id,oom_score_adj,the lowest oom_score_adj lmkd
+	# went for,kB in RAM,reason,numbers of /proc/meminfo and more]. The
+	# reason is a number. The words for it here are those of the lmkd of
+	# Android; the lmkd of a phone maker can mean something else by it.
+	# Where the size of the swap is among the numbers, the number after it
+	# is the free swap at that moment. The names come from the list of
+	# packages, by the user id.
+	swap_total=$(sed -n 's/^SwapTotal:[[:space:]]*\([0-9]*\).*/\1/p' "$R/proc/meminfo" 2>/dev/null)
+	{
+		echo "@packages"
+		cat "$R/data/system/packages.list" 2>/dev/null
+		echo "@kills"
+		logcat -d -b events -s killinfo 2>/dev/null | grep -F "killinfo"
+	} | awk -v swap_total="${swap_total:-0}" '
+function who(uid,    app, s) {
+	app = uid % 100000
+	if (app >= 90000)
+		return "an isolated process of an app"
+	if (app < 10000)
+		return "user id " app " of the system"
+	if (app in pkg) {
+		s = pkg[app]
+		if (app in more)
+			s = s " and others with its user id"
+		return s
+	}
+	return "user id " app
+}
+function why(r) {
+	r += 0
+	if (r == 0) return "memory stayed short after a kill"
+	if (r == 1) return "the phone did not respond"
+	if (r == 2) return "little free swap, and files are read again and again"
+	if (r == 3) return "little free memory and little free swap"
+	if (r == 4) return "little free memory, and files are read again and again"
+	if (r == 5) return "programs free memory themselves, and files are read again and again"
+	if (r == 6) return "little free memory, and most of what can be swapped is in swap"
+	if (r == 7) return "the page cache stayed small after files were read again and again"
+	return "not known to this script"
+}
+/^@/ { sec = substr($0, 2); next }
+sec == "packages" {
+	if ($2 in pkg)
+		more[$2] = 1
+	else
+		pkg[$2] = $1
+	next
+}
+{
+	i = index($0, "[")
+	j = index($0, "]")
+	if (i == 0 || j <= i)
+		next
+	n = split(substr($0, i + 1, j - i - 1), f, ",")
+	if (n < 6)
+		next
+	kills++
+	t = $1 " " substr($2, 1, 8)
+	if (kills == 1)
+		first = t
+	last = t
+	reason[f[6] + 0]++
+	victim[who(f[2])]++
+	free = ""
+	for (k = 7; k < n; k++)
+		if (swap_total > 0 && f[k] + 0 == swap_total + 0) {
+			free = sprintf(" %.0f %%", 100 * f[k + 1] / swap_total)
+			break
+		}
+	line[kills] = sprintf("%s %d %d %d %d %.0f %d%s", t, f[1], f[2], f[3], f[4],
+		f[5] / 1024, f[6], free)
+}
+END {
+	if (kills == 0) {
+		print "kills in the event log: 0"
+		exit
+	}
+	printf "kills in the event log: %d, from %s to %s\n", kills, first, last
+	print "by reason (its number, and what the lmkd of Android means by it):"
+	for (i = 0; i < 6; i++) {
+		best = ""
+		for (k in reason)
+			if (best == "" || reason[k] > reason[best] ||
+					(reason[k] == reason[best] && k + 0 < best + 0))
+				best = k
+		if (best == "")
+			break
+		printf "%d reason %d: %s\n", reason[best], best, why(best)
+		delete reason[best]
+	}
+	print "ended most often:"
+	for (i = 0; i < 8; i++) {
+		best = ""
+		for (k in victim)
+			if (best == "" || victim[k] > victim[best] ||
+					(victim[k] == victim[best] && k < best))
+				best = k
+		if (best == "")
+			break
+		printf "%d %s\n", victim[best], best
+		delete victim[best]
+	}
+	print "the last ones: time, pid, user id, oom_score_adj, the lowest oom_score_adj lmkd went for, MB in RAM, reason, free swap"
+	for (i = (kills > 8 ? kills - 7 : 1); i <= kills; i++)
+		print line[i]
+}'
+	# The event log keeps the newest entries of all kinds: its first one
+	# says for which time the count above stands.
+	since=$(logcat -d -b events 2>/dev/null | grep -E '^[0-9]' | head -n 1 | cut -c1-14)
+	[ -z "$since" ] || echo "the event log goes back to $since"
+	# Android logs every process that it starts: am_proc_start: [user of
+	# the phone,pid,user id,name,for what,component]. A program that is
+	# ended and started again and again stands out here.
+	logcat -d -b events -s am_proc_start 2>/dev/null | grep -F "am_proc_start" | awk '
+{
+	i = index($0, "[")
+	if (i == 0)
+		next
+	n = split(substr($0, i + 1), f, ",")
+	if (n < 4)
+		next
+	starts++
+	count[f[4]]++
+}
+END {
+	printf "processes that Android started, in the event log: %d\n", starts
+	if (starts == 0)
+		exit
+	print "started most often:"
+	for (i = 0; i < 8; i++) {
+		best = ""
+		for (k in count)
+			if (best == "" || count[k] > count[best] ||
+					(count[k] == count[best] && k < best))
+				best = k
+		if (best == "")
+			break
+		printf "%d %s\n", count[best], best
+		delete count[best]
+	}
+}'
+	# The log of lmkd itself. The lmkd of Android writes a line for each
+	# kill, with the name in single quotes: Kill <name> (<pid>), uid ...,
+	# oom_score_adj ... to free ...kB rss, ...kB swap; reason: ... The
+	# numbers in the reason differ from kill to kill; the count leaves
+	# them out. Another lmkd only says that a process was reaped.
 	lmkd=$(logcat -d -s lowmemorykiller 2>/dev/null | grep -F "lowmemorykiller")
 	kills=$(echo "$lmkd" | grep -e "Kill '" -e "Killing '")
 	if [ -n "$kills" ]; then
-		echo "kills in the log: $(echo "$kills" | grep -c "")"
-		echo "by reason:"
+		echo "kills in the log of lmkd: $(echo "$kills" | grep -c "")"
+		echo "by the reason lmkd wrote:"
 		echo "$kills" | awk '{
 	r = "(no reason given)"
 	if (match($0, /reason: /))
@@ -276,14 +475,26 @@ END {
 		printf "%d %s\n", count[r], r
 }' | sort -rn | head -n 6
 	else
-		echo "kills in the log: 0"
+		echo "kills in the log of lmkd: 0"
 	fi
 	if [ -n "$lmkd" ]; then
+		echo "lines of lmkd that say a process was reaped: $(echo "$lmkd" | grep -c "was reaped")"
 		echo "the last lines of lmkd:"
-		echo "$lmkd" | tail -n 10
+		echo "$lmkd" | tail -n 6
 	fi
-	echo "the last kills in the event log (killinfo):"
-	logcat -d -b events -s killinfo 2>/dev/null | grep -F "killinfo" | tail -n 4
+	# What lmkd compares the free swap with is in the properties.
+	if [ -r "$R/proc/meminfo" ]; then
+		awk '$1 == "SwapTotal:" { t = $2 }
+$1 == "SwapFree:" { f = $2 }
+END { if (t > 0) printf "free swap now: %.0f %% of its size\n", 100 * f / t }' "$R/proc/meminfo"
+	fi
+	if have getprop; then
+		props=$(getprop | grep -E 'swap_free_low|swap_used_threshold|swap_util_max')
+		if [ -n "$props" ]; then
+			echo "what the properties say about the swap:"
+			echo "$props"
+		fi
+	fi
 fi
 
 if have dmesg; then
@@ -297,6 +508,124 @@ if have dmesg; then
 	# The kernel names the program that empties the page cache.
 	echo "$log" | grep -e "alloc stall" -e "Out of memory" -e "alloc failed" \
 		-e "page allocation failure" -e "drop_caches: " | tail -n 16
+fi
+
+section "graphics buffers (dma-buf)"
+if [ -d "$R/sys/kernel/dmabuf/buffers" ]; then
+	# Every buffer has a directory with its size and with who made it.
+	# The name of the directory is a number, and a program that has the
+	# buffer open shows that number as "ino:" in its fdinfo, with
+	# "exp_name:" after it. Buffers of one size from one maker are a kind
+	# here. A buffer that no program has open lives on because a driver
+	# still uses it.
+	{
+		echo "@made"
+		grep -H . "$R"/sys/kernel/dmabuf/buffers/*/exporter_name 2>/dev/null
+		echo "@size"
+		grep -H . "$R"/sys/kernel/dmabuf/buffers/*/size 2>/dev/null
+		echo "@open"
+		grep -r -s -H -e "^ino:" -e "^exp_name:" "$R"/proc/[0-9]*/fdinfo 2>/dev/null
+	} | awk '
+# The n kinds with the largest sums; the two arrays are emptied by it.
+function kinds(sum, count, n,    i, k, best) {
+	for (i = 0; i < n; i++) {
+		best = ""
+		for (k in sum)
+			if (best == "" || sum[k] > sum[best] || (sum[k] == sum[best] && k < best))
+				best = k
+		if (best == "")
+			return
+		printf "T %.0f MB: %d of %s\n", sum[best] / 1048576, count[best], best
+		delete sum[best]
+	}
+}
+# The number of the buffer: the last part of the path in front of position i.
+function number(i,    d) {
+	d = substr($0, 1, i - 1)
+	sub(/^.*\//, "", d)
+	return d
+}
+/^@/ { sec = substr($0, 2); next }
+sec == "made" && (i = index($0, "/exporter_name:")) > 0 { made[number(i)] = substr($0, i + 15) }
+sec == "size" && (i = index($0, "/size:")) > 0 { size[number(i)] = substr($0, i + 6) + 0 }
+sec == "open" {
+	seen_open = 1
+	if ((i = index($0, ":ino:")) > 0) {
+		path = substr($0, 1, i - 1)
+		ino = substr($0, i + 5) + 0
+	} else if ((i = index($0, ":exp_name:")) > 0 && substr($0, 1, i - 1) == path) {
+		n = split(path, part, "/")
+		pid = part[n - 2]
+		if (!((pid, ino) in has)) {
+			has[pid, ino] = 1
+			held[pid] += size[ino]
+			bufs[pid]++
+		}
+		open_in[ino] = 1
+	}
+}
+END {
+	for (d in size) {
+		total += size[d]
+		n_all++
+		k = sprintf("%d kB from %s", size[d] / 1024, made[d])
+		all_sum[k] += size[d]
+		all_count[k]++
+		if (!(d in open_in)) {
+			lost += size[d]
+			n_lost++
+			lost_sum[k] += size[d]
+			lost_count[k]++
+		}
+	}
+	printf "T %d buffers, %.0f MB\n", n_all, total / 1048576
+	if (n_all == 0)
+		exit
+	print "T the kinds that add up to the most:"
+	kinds(all_sum, all_count, 10)
+	if (!seen_open) {
+		print "T which programs have them open could not be read"
+		exit
+	}
+	print "T the programs that have the most of them open (MB, buffers, pid, name), a buffer counted for each program that has it:"
+	for (i = 0; i < 10; i++) {
+		best = ""
+		for (pid in held)
+			if (best == "" || held[pid] > held[best] ||
+					(held[pid] == held[best] && pid + 0 < best + 0))
+				best = pid
+		if (best == "")
+			break
+		printf "P %.0f %d %d\n", held[best] / 1048576, bufs[best], best
+		delete held[best]
+	}
+	printf "T buffers that no program has open and a driver alone holds: %d, %.0f MB\n", n_lost, lost / 1048576
+	if (n_lost > 0) {
+		print "T their kinds:"
+		kinds(lost_sum, lost_count, 5)
+	}
+}' | while read -r line; do
+		case "$line" in
+		"P "*) echo "${line#P } $(name_of "${line##* }")" ;;
+		*) echo "${line#T }" ;;
+		esac
+	done
+	# MediaTek counts the same, mappings included.
+	[ -r "$R/proc/dma_heap/stats" ] &&
+		awk '/kernel rss:/ { printf "by the count of MediaTek (/proc/dma_heap/stats) no program holds: %.0f MB\n", $(NF - 1) / 1024 }' \
+			"$R/proc/dma_heap/stats" 2>/dev/null
+else
+	echo "-- /sys/kernel/dmabuf/buffers: not there"
+fi
+
+section "GPU driver (pages of 4 KB)"
+if [ -r "$R/proc/mtk_mali/gpu_memory" ]; then
+	# The first line is the sum; the others are one for each user of
+	# the GPU, with the id of the program at the end.
+	head -n 1 "$R/proc/mtk_mali/gpu_memory"
+	tail -n +2 "$R/proc/mtk_mali/gpu_memory" | awk '{ print $2, $3 }' | sort -rn | head -n 8
+else
+	echo "-- /proc/mtk_mali/gpu_memory: not there"
 fi
 
 section "pressure"
@@ -347,23 +676,24 @@ fi
 section "kernel threads and lmkd"
 show_threads 'kswapd0|kcompactd0|zram0_wbd|lmkd'
 
-section "programs with the most memory (kB): in RAM + in swap, in RAM, in swap, oom_score_adj, pid, name"
+section "programs with the most memory (kB): in RAM, in swap, the same two with shared pages divided among their users, oom_score_adj, pid, name"
+# VmRSS and VmSwap count a page in full for every program that shares it;
+# all apps share the pages of the zygote, in RAM and in swap. Pss and SwapPss
+# of smaps_rollup give each of them its part.
 cat "$R"/proc/[0-9]*/status 2>/dev/null | awk '
 function out() { if (rss + swp > 0) printf "%d %d %d %d\n", rss + swp, rss, swp, pid }
 /^Name:/ { if (seen) out(); seen = 1; rss = 0; swp = 0; pid = 0 }
 /^Pid:/ { pid = $2 }
 /^VmRSS:/ { rss = $2 }
 /^VmSwap:/ { swp = $2 }
-END { if (seen) out() }' | sort -rn | head -n 25 | while read -r sum rss swp pid; do
+END { if (seen) out() }' | sort -rn | head -n 25 | while read -r _ rss swp pid; do
 	adj=$(cat "$R/proc/$pid/oom_score_adj" 2>/dev/null)
-	name=""
-	# All three digits for the zero byte and the newline: after "\0" the
-	# tr of toybox takes the next backslash for one more digit, and then
-	# it is the letter n that becomes a space.
-	[ -r "$R/proc/$pid/cmdline" ] &&
-		name=$(tr '\000\012' '  ' < "$R/proc/$pid/cmdline" | cut -d' ' -f1)
-	[ -n "$name" ] || name=$(cat "$R/proc/$pid/comm" 2>/dev/null)
-	echo "$sum $rss $swp ${adj:-?} $pid ${name:-?}"
+	fair=""
+	[ -r "$R/proc/$pid/smaps_rollup" ] &&
+		fair=$(awk '$1 == "Pss:" { p = $2 }
+$1 == "SwapPss:" { s = $2 }
+END { print (p == "" ? "?" : p), (s == "" ? "?" : s) }' "$R/proc/$pid/smaps_rollup" 2>/dev/null)
+	echo "$rss $swp ${fair:-? ?} ${adj:-?} $pid $(name_of "$pid")"
 done
 
 section "memory"
@@ -405,24 +735,6 @@ else
 	echo "-- /proc/vmallocinfo: not there"
 fi
 
-section "graphics buffers (dma-buf)"
-if [ -d "$R/sys/kernel/dmabuf/buffers" ]; then
-	cat "$R"/sys/kernel/dmabuf/buffers/*/size 2>/dev/null |
-		awk '{ s += $1; n++ } END { printf "%d buffers, %.0f MB\n", n, s / 1048576 }'
-else
-	echo "-- /sys/kernel/dmabuf/buffers: not there"
-fi
-
-section "GPU driver (pages of 4 KB)"
-if [ -r "$R/proc/mtk_mali/gpu_memory" ]; then
-	# The first line is the sum; the others are one for each user of
-	# the GPU, with the id of the program at the end.
-	head -n 1 "$R/proc/mtk_mali/gpu_memory"
-	tail -n +2 "$R/proc/mtk_mali/gpu_memory" | awk '{ print $2, $3 }' | sort -rn | head -n 8
-else
-	echo "-- /proc/mtk_mali/gpu_memory: not there"
-fi
-
 section "sysctl"
 # A dirty ratio reads 0 while the limit is set in bytes, so both are shown.
 for f in swappiness page-cluster watermark_scale_factor watermark_boost_factor \
@@ -439,7 +751,7 @@ show_dir /sys/module/trace_mmstat/parameters
 
 if have getprop; then
 	section "properties"
-	getprop | grep -i -E 'lmk|zram|ram_expand|dha_|chimera|low_ram|config\.swap'
+	getprop | grep -i -E 'lmk|zram|ram_expand|dha_|chimera|config\.low_ram|config\.swap'
 fi
 
 section "boot arguments about memory"
@@ -503,8 +815,21 @@ for d in "$R"/sys/kernel/tracing "$R"/sys/kernel/tracing/instances/*; do
 done
 [ -n "$found" ] || echo "-- /sys/kernel/tracing: not there"
 
-section "reserved before Linux starts"
-show /proc/memsize/reserved
+section "reserved before Linux starts (kB)"
+if [ -r "$R/proc/memsize/reserved" ]; then
+	# The kernels of Samsung list every area and then the sums. The list
+	# is the same after every start: the ten largest areas are enough.
+	awk '$1 ~ /^0x/ {
+	for (i = 2; i < NF; i++)
+		if ($(i + 1) == "KB") {
+			printf "%d %s %s\n", $i, $(NF - 1), $NF
+			break
+		}
+}' "$R/proc/memsize/reserved" | sort -rn | head -n 10
+	awk '$2 == ":"' "$R/proc/memsize/reserved"
+else
+	echo "-- /proc/memsize/reserved: not there"
+fi
 
 echo
 echo "== end of the report =="
