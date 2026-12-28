@@ -483,6 +483,78 @@ out, and the kernel image decides none of them:
 * A program emptied the page cache 26 times. What it drops is read from
   flash again, on top of the 383 GB above.
 
+### Five hours later
+
+A fourth look in the same boot, 4.8 hours after the third and 46.5 hours
+after the restart, with nothing changed in between. Its report was the
+first that arrived whole, and the first of version 4 of the script, which
+counts what `lmkd` ended and shows who has the graphics buffers.
+
+| | After 41.6 hours | After 46.5 hours | In the 4.8 hours between |
+|---|---|---|---|
+| Swapped out and in | 310 GB and 211 GB | 412 GB and 293 GB | 21 GB and 17 GB an hour |
+| Files read again | 383 GB | 492 GB | 22.5 GB an hour |
+| Read from flash | 515 GB | 645 GB | 27 GB an hour |
+| `allocstall` | 523,006 | 838,422 | 65,000 an hour |
+| Time stalled, some and full | 1,705 s and 1,054 s | 2,468 s and 1,468 s | 4.4 % and 2.4 % of the time |
+| Processor time of `kswapd0` | 6,486 s | 8,893 s | 14 % of one core |
+| Slab, page tables, kernel stacks, vmalloc | 382, 97, 56 and 227 MB | 394, 101, 57 and 227 MB | |
+| Graphics buffers (dma-buf) | 492 MB in 587 buffers | 565 MB in 656 buffers | |
+| Programs ended by the kernel (`oom_kill`) | 5 | 6 | |
+| A program emptied the page cache (`drop_caches`) | 26 times | 32 times | |
+
+Those 4.8 hours were an evening of use, and an hour of them moved more than
+twice what an hour of the 41.6 hours before had moved.
+
+* `lmkd` ended a process 171 times in the 24.6 minutes that the event log
+  still held, seven a minute, and Android started 188 processes in the same
+  log. 169 of the kills have reason 3, and the last eight came with 52 to
+  53 % of the swap free: the limit of 1.9 GB of free swap again, which a
+  zram of 3.5 GB reaches with 1.7 GB in swap. Eight packages make up 90 of
+  the kills, each ended 8 to 15 times. Seven of them are also among the
+  eight that Android started most often, 8 to 16 times each: what `lmkd`
+  ends, Android starts again, and it is ended again. The report does not
+  say how much of the rates in the table this loop makes.
+* zram had taken up to 714 MB of RAM at some moment of those hours: its
+  peak was 631 MB at the third look, and it held 321 MB at this one. The
+  kernel ended one more process itself in the same hours. At the 5 : 1 of
+  both looks, 714 MB are 3.5 GB of pages, all that this zram takes. How
+  well the pages of that moment could be packed is not known, so the peak
+  alone does not prove that the swap was full.
+* Every graphics buffer is open in a program; no driver holds one alone.
+  443 of the 565 MB are 97 buffers of 4,672 kB each, which is about what a
+  picture of the whole screen takes; that is a guess from the size. The
+  system's own interface (`com.android.systemui`) has 311 MB in 462
+  buffers open and the launcher 197 MB in 102. The compositor has 400 MB
+  open, and by the sums nearly all of that is the same buffers once more:
+  it shows what the programs hand it. So these two programs of One UI have
+  508 of the 565 MB, and with that most of the 430 MB that the phone had
+  more than an hour after a restart; that report did not say who had the
+  135 MB of then. The kernel only hands the memory out. Whether the two
+  give it back when they are started again has not been tried, and which
+  windows the buffers are for the report of version 4 does not say.
+  Memory that cannot be swapped takes the place of memory that can, and
+  that goes to swap or is read from flash again. An hour after a restart
+  this system had 1.4 GB in swap, 0.3 GB less than a zram of 3.5 GB may
+  hold before this `lmkd` starts, and the buffers grew by more than that.
+  So they may be what takes the phone from smooth to stuttering within a
+  day: that fits the numbers, and no report has shown it.
+* The phone was awake for 46.4 of the 46.5 hours. That is what its
+  processors counted, next to the uptime; a processor that was switched off
+  for a while counts less, so the number can be too low, not too high. The
+  phone as good as never slept in two days. The report of version 4 does
+  not say why. Nothing that this project added to the kernel holds a wakeup
+  source, by its code; that has not been measured either. Version 5 of the
+  script has a part about sleep.
+* The kernel log had no line that names who emptied the page cache. The
+  kernel writes one for each time until a program adds 4 to the number it
+  writes to `drop_caches`, and from then on none until the next start; and
+  this phone loses lines of the kernel log within minutes. What the 32
+  times dropped is small next to the rest: the page cache was 0.6 to 1 GB
+  each time the script looked, and a drop cannot take more than is there.
+  If it was that size each of the 32 times, that is some 20 to 30 GB of
+  the 645 GB that were read from flash.
+
 ### Swap-in and the CMA areas
 
 Part of the RAM is in CMA areas: 64 MB from the boot arguments, and an area
@@ -639,7 +711,9 @@ a machine.
 * Graphics buffers. Apps and the system get them from the dma-buf heaps,
   which are stock modules. They are RAM that reclaim cannot free and that
   cannot be swapped: 135 MB an hour after a restart, 492 MB at the third
-  look. The report shows which programs have them open.
+  look, 565 MB at the fourth. The report shows which programs have them
+  open: at the fourth look 508 MB were with the system's own interface and
+  the launcher, see "Five hours later".
 * `vm.swappiness` and `vm.extra_free_kbytes`. One UI writes them, whatever
   the kernel starts with: 145 and 74940 at the first look, 130 and 74940 at
   the second. The two dirty ratios read 0 at the second look: a limit in
@@ -649,10 +723,18 @@ a machine.
 * A program that empties the page cache. `drop_pagecache` in `/proc/vmstat`
   counts how often one wrote to `/proc/sys/vm/drop_caches`: three times in
   the 73 minutes of the second look, 26 times in the 41.6 hours of the
-  third. What it drops has to be read from flash again when it is needed,
-  on top of what reclaim drops. The kernel log names the program, as
-  `<name> (<pid>): drop_caches: 1`, and the report shows these lines while
-  the log still has them; on this phone it loses them within minutes.
+  third, 32 times in the 46.5 hours of the fourth. What it drops has to be
+  read from flash again when it is needed, on top of what reclaim drops;
+  on this phone that was the smaller part by far, see "Five hours later".
+  The kernel log names the program, as `<name> (<pid>): drop_caches: 1`,
+  until a program adds 4 to the number it writes, and the report shows
+  these lines while the log still has them; on this phone it loses them
+  within minutes.
+* Whether the phone sleeps. Android sends the kernel to sleep when nothing
+  holds a wake lock, and a driver or a wakeup source can stop each try. At
+  the fourth look the phone had been awake for all but a few minutes of two
+  days. On a phone that does not sleep, what runs in the background runs
+  through the night as well.
 * The stock module `trace_mmstat.ko` collects memory numbers for a trace
   once a second, also when nobody traces, and walks all processes for it.
   This stops it until the next boot:
@@ -671,20 +753,38 @@ The summary comes first. It has the numbers of the tables above for an
 hour in which the phone was awake, which is what to compare between two
 kernels or two settings: the waits for memory, the share of reclaim that
 programs did themselves, and the time stalled. A report of version 3 or
-older counts hours of uptime, nights included. The summary also shows how
-much RAM zram holds, how much was read from flash and how much of it a
-second time, how many processes and threads were started, and how the
-memory that the kernel holds is divided.
+older counts hours of uptime, nights included; version 4 takes the hours
+awake from what the processors counted, version 5 from the clock of the
+kernel that stands still in sleep. The summary also shows how much RAM
+zram holds and the most it ever held, how much was read from flash and how
+much of it a second time, how many processes and threads were started, and
+how the memory that the kernel holds is divided.
 
 Below the summary, what changes from hour to hour is at the top:
 
-* The programs that `lmkd` ended, from the event log: how many and in
-  which time, by reason, which ones most often, and for the last ones the
-  `oom_score_adj` and the free swap at that moment. With them the free swap
-  now and what the properties give `lmkd` to compare it with.
+* The programs that `lmkd` ended, from the event log: how many and in how
+  many minutes, by reason, which ones most often, and for the last ones the
+  `oom_score_adj` and the free swap at that moment. Next to them the
+  processes that Android started in the same log, with what each of the
+  most frequent ones was started for, the free swap now and what the
+  properties give `lmkd` to compare it with.
+* Sleep, from version 5 on: how long the phone was asleep since its start,
+  how often the kernel went to sleep and how often a try failed, at which
+  step and device, what ended the last sleep, the wakeup sources of the
+  kernel that were held the longest, and what Android holds: the wake locks
+  of the programs at this moment, and for how long it held its own blockers
+  in all. While Android holds one of those it does not send the kernel to
+  sleep, and the counts of the kernel do not move.
 * The lines of the kernel log about memory.
 * The graphics buffers: how many of which size, the programs that have the
-  most of them open, and those that no program has open any more.
+  most of them open, each with its largest kinds, and the buffers that no
+  program has open any more. From version 5 on also the names of the
+  buffers. Android asks for the buffers of a window under a name that holds
+  the name of the window, and the kernel of MediaTek lets the graphics
+  library pass that name on to the buffer; where it does, the report says
+  which windows the memory is for. A number in a name is shown as `N` and
+  the name ends after the first `#N`, so that the buffers of a window that
+  was opened again and again add up.
 * Swap, the counters, and the 25 largest programs. Each has its part of
   the pages that it shares with others next to the plain numbers: all apps
   share the pages of the zygote, in RAM and in swap, and `VmRSS` and
@@ -693,26 +793,33 @@ Below the summary, what changes from hour to hour is at the top:
 The settings follow, and what is the same after every start is at the end:
 the boot arguments about memory, the modules, the trace buffers and what is
 reserved before Linux starts. The last line is `== end of the report ==`.
-A report without it lost its end on the way, as the reports from the phone
-did so far; `tail -n 1` on the phone shows whether it was whole there.
+A report without it lost its end on the way, as the first two reports
+from the phone did; `tail -n 1` on the phone shows whether it was whole
+there.
 
 The script only reads; for the names of the apps that were ended it reads
-the list of packages of Android. The report contains the names of the
-programs that use the most memory and of those `lmkd` ended, which is
-worth knowing before it is passed on. With debugfs mounted it also shows
-how much of each CMA area its owner has taken. Where debugfs is not
-mounted, this mounts it until the next start:
+the list of packages of Android, and for the wake locks it asks Android
+(`dumpsys`). The report contains the names of the programs that use the
+most memory, of those `lmkd` ended and of those that hold a wake lock, and
+the names of windows, which is worth knowing before it is passed on. With
+debugfs mounted it also shows how much of each CMA area its owner has
+taken. Where debugfs is not mounted, this mounts it until the next start:
 
     # mount -t debugfs debugfs /sys/kernel/debug
 
-`tools/memreport_test/run.sh` runs the script on the PC against three
+`tools/memreport_test/run.sh` runs the script on the PC against four
 made-up copies of `/proc` and `/sys`: one with the counters of the first
-look above, and one each with the files of the second and of the third. It
-compares the summary with numbers worked out by hand, and for the third
-copy also what the script makes of the kills in the event log of that
-phone. With the build tools of "Build" in place it also runs it with toybox
-and one-true-awk, the tools of Android, and with `mksh`, the shell of
-Android, when that is installed.
+look above, and one each with the files of the second, the third and the
+fourth. It compares the summary with numbers worked out by hand, and for
+the third copy also what the script makes of the kills in the event log of
+that phone. No report from the phone has the part about sleep or the names
+of the buffers yet: the files and the output of Android that the test
+feeds it for those are written from the sources of this kernel and from
+what Android's programs are known to print, not from the phone. Whether
+the buffers of that phone have names at all is not known. With the build
+tools of "Build" in place it also runs it with toybox and one-true-awk,
+the tools of Android, and with `mksh`, the shell of Android, when that is
+installed.
 
 ## CPU overclock
 
