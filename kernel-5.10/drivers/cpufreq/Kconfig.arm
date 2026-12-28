@@ -153,6 +153,12 @@ config HELIOZ_CPU_OC
 	  /sys/module/helioz_cpu_oc/parameters/, the kernel command line
 	  ("helioz_cpu_oc.big_khz=...") or the boot values below.
 
+	  The firmware may run a domain slower than the row that is asked
+	  for, and cpufreq does not show that. The clock is therefore
+	  measured on the CPUs: a frequency the cores do not reach is not
+	  taken, and a row that the firmware does not deliver is replaced
+	  by the stock row until it does (parameter "check").
+
 	  A frequency above the stock one is outside what the SoC was
 	  qualified for: the system may hang or reset, it runs hotter, and
 	  a raised voltage wears the SoC out faster. Written for the MT6789.
@@ -200,7 +206,7 @@ config HELIOZ_CPU_OC_BIG_BOOT_KHZ
 
 config HELIOZ_CPU_OC_MAX_BOOST_UV
 	int "Highest voltage accepted, above the stock voltage (uV)"
-	range 0 300000
+	range 0 500000
 	default 100000
 	help
 	  The voltage of the top row can be raised by at most this much
@@ -223,6 +229,77 @@ config HELIOZ_CPU_OC_BIG_BOOT_UV
 	  As HELIOZ_CPU_OC_LITTLE_BOOT_UV, for the big domain.
 
 endif # HELIOZ_CPU_OC
+
+config HELIOZ_LIMITS
+	bool "HelioZ: let the CPU keep its speed when it is hot or the battery is weak"
+	depends on ARM64 && OF && THERMAL
+	help
+	  On the MT6789 the firmware slows the CPUs and the GPU down to keep
+	  the hottest sensor at a target junction temperature, 95 C as
+	  shipped, and the heat service of the vendor lowers that target and
+	  sets power budgets when the phone gets warm. Drivers and programs
+	  ask cpufreq for a lower maximum frequency besides: with a battery
+	  that is low or weak, in a power saving mode.
+
+	  This option adds two switches to the kernel image, in
+	  /sys/module/helioz_limits/parameters/:
+
+	    ttj_mc       the lowest target that the firmware is left with, in
+	                 millidegrees; a lower target is replaced, a power
+	                 budget is taken away, and trip points of the SoC
+	                 sensors below it are moved up to it
+	    freq_limits  N: cpufreq ignores the requests for a lower maximum
+	                 frequency
+
+	  Neither does anything until it is set. The module of the vendor
+	  that owns the target, thermal_interface.ko, stays as it is.
+
+	  Two protections are not touched: the sensor hardware resets the SoC
+	  at 113.5 C, and the kernel powers the phone off at the critical
+	  trip point of the zone "soc_max", the same temperature. A target
+	  ends 3.5 C below the second, so that the control of the firmware
+	  has room to overshoot.
+
+	  A SoC that runs hotter than it was qualified for wears out faster,
+	  and the phone and its battery get hotter with it: what the heat
+	  service does for the temperature of the case is overruled by a
+	  target. Without the frequency limits a phone with a weak or nearly
+	  empty battery can switch off under load. Written for the MT6789.
+
+	  If in doubt, say N.
+
+if HELIOZ_LIMITS
+
+config HELIOZ_LIMITS_TTJ_MAX_MC
+	int "Highest target junction temperature accepted (millidegrees C)"
+	range 60000 110000
+	default 110000
+	help
+	  Values above this one are refused. 110000 is the most there is:
+	  3.5 C below the reset by the sensor hardware. A target also keeps
+	  that distance from the critical trip point of "soc_max", should a
+	  device tree have a lower one than the MT6789's 113.5 C.
+
+config HELIOZ_LIMITS_TTJ_BOOT_MC
+	int "Target junction temperature from boot (millidegrees C)"
+	range 0 110000
+	default 0
+	help
+	  0 starts as stock; a target is then set at run time, where a value
+	  that the phone does not stand costs one restart.
+
+	  Any other value is put in when the cpufreq driver is loaded, in the
+	  first seconds of every boot. Use a value only after it has proved
+	  itself at run time: a phone that resets with it on the way up
+	  needs another kernel to start again.
+
+config HELIOZ_LIMITS_FREQ_BOOT_OFF
+	bool "Ignore requests for a lower maximum CPU frequency from boot"
+	help
+	  The same as freq_limits=N, from the start. Say N to start with the
+	  limits in force.
+
+endif # HELIOZ_LIMITS
 
 config ARM_OMAP2PLUS_CPUFREQ
 	bool "TI OMAP2+"

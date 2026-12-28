@@ -5141,13 +5141,19 @@ got_pg:
 			a_file += node_page_state(pgdat, NR_ACTIVE_FILE);
 			in_file += node_page_state(pgdat, NR_INACTIVE_FILE);
 		}
-		pr_info("alloc stall: timeJS(ms):%u|%u rec:%lu|%lu ret:%d o:%d gfp:%#x(%pGg) AaiFai:%lukB|%lukB|%lukB|%lukB\n",
+		/*
+		 * HeliosKernel: with the free memory, and how much of it is
+		 * in the CMA areas, which only some allocations may use.
+		 */
+		pr_info("alloc stall: timeJS(ms):%u|%u rec:%lu|%lu ret:%d o:%d gfp:%#x(%pGg) AaiFai:%lukB|%lukB|%lukB|%lukB free:%lukB cma:%lukB\n",
 			jiffies_to_msecs(jiffies - jiffies_s),
 			stime_d / NSEC_PER_MSEC,
 			did_some_progress, pages_reclaimed, retry_loop_count,
 			order, gfp_mask, &gfp_mask,
 			a_anon << (PAGE_SHIFT-10), in_anon << (PAGE_SHIFT-10),
-			a_file << (PAGE_SHIFT-10), in_file << (PAGE_SHIFT-10));
+			a_file << (PAGE_SHIFT-10), in_file << (PAGE_SHIFT-10),
+			global_zone_page_state(NR_FREE_PAGES) << (PAGE_SHIFT - 10),
+			global_zone_page_state(NR_FREE_CMA_PAGES) << (PAGE_SHIFT - 10));
 	}
 	return page;
 }

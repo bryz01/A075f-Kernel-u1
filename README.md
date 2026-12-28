@@ -10,18 +10,24 @@ RAM model.
 |---|---|---|
 | Root | KernelSU (BakaSU submodule), manual hooks in `fs/` and `kernel/reboot.c` | kernel image |
 | Memory | Boot defaults `vm.swappiness=100`, `vm.page-cluster=0`, `vm.dirty_background_ratio=5`, `vm.dirty_ratio=15` | kernel image |
+| Memory | Pages that come back from swap may use the CMA areas; `kswapd` may run on all eight cores instead of the six slow ones; Samsung's debug dump for a small page cache is off; the buffer for kernel traces is 64 KB for each core instead of 1.4 MB. See "Memory" | kernel image |
 | Overhead | UBSAN bounds checks, KFENCE, in-kernel headers and Samsung's F2FS block-operation debug disabled | kernel image (UBSAN: rebuilt modules too) |
 | Network | TCP BBR as the default congestion control (CUBIC stays available) | kernel image |
 | Crypto | ARMv8 crypto-extension GHASH (GCM) and CCM, arm64-optimised SHA-512, LZ4HC | kernel image |
 | Compiler | `-mtune=cortex-a76` | image and modules |
 | Input | The two functions the stock input booster needs are exported, so the stock touch boost loads as it does with the stock kernel | kernel image |
-| GPU | Stock-signed 1100 MHz OPP enabled, undervolt parameter (default 0 = stock voltage), AVS kept | `mtk_gpufreq_mt6789.ko` |
-| CPU | Overclock: the fastest operating point of both clusters can be raised at run time, up to 2.8 GHz (A55) / 3.2 GHz (A76); stock after boot, see "CPU overclock" | kernel image |
-| CPU | Per-bank EEM voltage offset under `/proc/eem` (default 0 = stock voltage) | `cpuhvfs.ko` |
-| Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
+| GPU | Stock-signed 1100 MHz OPP enabled, voltage offset for every row (default 0 = stock voltage), AVS kept | `mtk_gpufreq_mt6789.ko` |
+| GPU | Overclock: frequency and voltage of the fastest operating point can be raised at run time; values up to 2.0 GHz and 1.1 V are accepted, which says nothing about what the GPU reaches; stock after boot, see "GPU overclock" | `mtk_gpufreq_mt6789.ko` |
+| CPU | Overclock: the fastest operating point of both clusters can be raised at run time; values up to 3.5 GHz are accepted, which says nothing about what the chip reaches; stock after boot, see "CPU overclock" | kernel image |
+| CPU | Per-bank EEM voltage offset under `/proc/eem`, up to 70 steps (default 0 = stock voltage) | `cpuhvfs.ko` |
+| CPU | Limits under load: the temperature the firmware keeps the chip at can be raised from 95 °C to 110 °C at most, and the frequency limits for a weak battery and from programs can be ignored; stock after boot, see "Limits under load" | kernel image |
+| Thermal | 85 °C ceiling for the CPU/GPU limit gates and the TTJ floor; each can be set up to 110 °C | `mtk_gpufreq_mt6789.ko`, `cpufreq_limit.ko`, `thermal_interface.ko` |
 | Fixes | Leak and error-path fixes in PBM, JATM, FPSGO, EEM/cpufreq debug and a few other drivers | their modules |
 
-Android init may override the VM sysctls after boot.
+The system can set the VM sysctls again after boot, and One UI does: a phone
+showed `vm.swappiness` at 145 and, after another start, at 130, and both
+dirty ratios at 0, which is what they read once a limit in bytes is written
+in their place. See "Memory".
 
 `cpuhvfs.ko`, `cpufreq_limit.ko` and the JATM and FPSGO drivers are not part
 of the A07 firmware, so their rows do not apply to this phone as it is.
@@ -376,6 +382,445 @@ Two more options are pinned because the modules do not build without them:
   switched off, and it costs nothing at run time because the MT6789 has no APU
   device.
 
+## Memory
+
+Besides the boot defaults in the table at the top, four things in the
+memory management of the kernel image differ from the stock kernel. They
+work with the stock modules.
+
+| Change | After boot | Switch |
+|---|---|---|
+| A page that is read back from swap may be taken from the CMA areas | on | `/sys/module/helioz_mm/parameters/swapin_cma`, `Y` or `N` |
+| `kswapd`, the thread that frees memory in the background, may run on all eight cores | all eight | `CONFIG_KSWAPD_CPU`; at run time with `taskset`, see below |
+| Samsung's dump of the memory state while the page cache is small | off | `/sys/module/helioz_mm/parameters/lowfile_dump`, `Y` or `N` |
+| The buffer for kernel traces, once something uses it | 64 KB for each core; the stock kernel takes 1.4 MB | `trace_buf_size=` in `CONFIG_CMDLINE`; at run time `/sys/kernel/tracing/buffer_size_kb` |
+
+`N` for the first and `Y` for the third is what the stock kernel does. Both
+can be given at boot too, as `helioz_mm.swapin_cma=0` and
+`helioz_mm.lowfile_dump=1`.
+
+The first three have run on a phone, for up to 41.6 hours: the reports of
+`tools/memreport.sh`, below, show this kernel with `swapin_cma` at `Y`,
+`lowfile_dump` at `N` and `kswapd` allowed on all eight cores. What each of
+them does to a day of use is not measured; the looks at the phone below
+differ in more than the kernel. **The size of the trace buffer has not run
+on a phone.**
+
+### The numbers behind it
+
+Two looks at one Galaxy A07 with 4 GB. The first is from logs that were
+taken when the phone had become slow, after about a day of use. Which
+kernel ran is not known, and the uptime no more exactly than that; the
+stock kernel and this one before these changes do the same here. The second
+is a report of `tools/memreport.sh`, below, 73 minutes after a restart, with
+this kernel and with RAM Plus switched off. The phone then ran the One UI of
+another Samsung phone as a port (Android 17), not Samsung's firmware for
+the A07; whether it did at the first look is not recorded.
+
+| | Slow, after about a day | 73 minutes after a restart |
+|---|---|---|
+| RAM Plus | 4 GB | off |
+| zram | 8 GB large, 3.2 GB of it in use | 4 GB large, 1.4 GB of it in use |
+| Swapped out and in since boot | 274 GB and 250 GB | 10.8 GB and 5.7 GB; in an hour 8.9 GB and 4.7 GB |
+| Times a program had to wait and free memory itself (`allocstall`) | 592,441, which is 2,160 for each GB swapped out; 417,267 of them for pages of programs, the rest for the kernel and its drivers | 3,171, which is 290 for each GB swapped out and 2,604 in an hour; 2,479 of them for pages of programs |
+| Share of that work in all scanning for memory | 11.3 %; the rest is `kswapd` | 1.6 % |
+| Memory pressure over 10 s (`/proc/pressure/memory`) | some 26 %, full 11 % | some 0 %, full 0 % |
+| Time since boot in which a program was stalled for memory, some and full | 1,457 s and 879 s | 24 s and 11 s, which is 0.5 % and 0.3 % of the uptime |
+
+At the first look the phone lived in swap, the background thread did not
+keep up, and programs stalled. If its uptime was a day, it swapped out
+11 GB in an hour and programs waited 25,000 times in an hour. The second
+look is better in every row, and it cannot say why: the kernel, RAM Plus
+and the time since the restart all differ, and a phone is at its best in
+its first hour. What it does show is how much such a phone moves when
+nothing is wrong: in an hour 9 GB go to swap, and 7.7 GB of files that
+reclaim had dropped are read from flash a second time
+(`workingset_refault_file`).
+
+### After a day and a half
+
+A third look at that phone, when it stuttered: 41.6 hours after a restart,
+with the kernel of the second look, RAM Plus off, and a zram that its owner
+had set up again with 3.5 GB and zstd.
+
+| | 73 minutes after a restart | After 41.6 hours |
+|---|---|---|
+| Swap in use | 1.4 GB of 4 GB; lz4 keeps it in 474 MB of RAM | 1.7 GB of 3.5 GB; zstd keeps it in 363 MB |
+| Graphics buffers (dma-buf) | 135 MB in 174 buffers | 492 MB in 587 buffers |
+| Slab, page tables, kernel stacks, vmalloc | 365, 110, 59 and 226 MB | 382, 97, 56 and 227 MB |
+| Swapped out and in for each hour of uptime | 8.9 GB and 4.7 GB | 7.5 GB and 5.1 GB |
+| Files read again for each hour of uptime | 7.7 GB | 9.2 GB; 383 GB in all, of the 515 GB that were read from flash |
+| `allocstall` for each hour of uptime | 2,604 | 12,561 |
+| Share of the programs in all scanning for memory | 1.6 % | 7.4 % |
+| Time stalled, some and full | 0.5 % and 0.3 % of the uptime | 1.1 % and 0.7 % |
+| Programs ended by `lmkd` | not in that report | ten in the 41 seconds before the report |
+| Programs ended by the kernel (`oom_kill`) | none | 5 |
+| A program emptied the page cache (`drop_caches`) | 3 times | 26 times |
+
+The 41.6 hours include the nights, in which a phone moves nothing, so the
+numbers for an hour are too low next to those of the first hour after a
+restart. The script has counted hours awake since then.
+
+What the kernel holds for itself did not grow. Three other things stand
+out, and the kernel image decides none of them:
+
+* `lmkd` ended programs all the time. The four kills in the event log have
+  reason 3, which in Android's `lmkd` is "a watermark is breached and swap
+  is low", and they came with 50 to 51 % of the swap free. Of the limits in
+  the properties only `sys.lmk.slmk_16up_swap_free_low_percentage` fits,
+  53. That is `sys.lmk.slmk_16up_swap_used_threshold_kb`, 1966080, as a
+  share of the size of the swap. So this `lmkd` seems to call swap low
+  when less than 1.9 GB of it are free, whatever its size: with 3.5 GB of
+  zram from 1.7 GB in swap on, with 4 GB from 2.2 GB, with the 8 GB of RAM
+  Plus from 6.3 GB. An hour after a restart this system had 1.4 GB in swap.
+  For three of the four kills `lmkd` went for programs with an
+  `oom_score_adj` of 850 and more, for one of 251 and more. The system and
+  what counts as visible are below that, and by the list of programs in
+  that report they hold most of what is in swap.
+* The graphics buffers grew by 357 MB. Reclaim cannot free them and they
+  cannot be swapped. That report does not say who had them; the script
+  shows it now.
+* A program emptied the page cache 26 times. What it drops is read from
+  flash again, on top of the 383 GB above.
+
+### Five hours later
+
+A fourth look in the same boot, 4.8 hours after the third and 46.5 hours
+after the restart, with nothing changed in between. Its report was the
+first that arrived whole, and the first of version 4 of the script, which
+counts what `lmkd` ended and shows who has the graphics buffers.
+
+| | After 41.6 hours | After 46.5 hours | In the 4.8 hours between |
+|---|---|---|---|
+| Swapped out and in | 310 GB and 211 GB | 412 GB and 293 GB | 21 GB and 17 GB an hour |
+| Files read again | 383 GB | 492 GB | 22.5 GB an hour |
+| Read from flash | 515 GB | 645 GB | 27 GB an hour |
+| `allocstall` | 523,006 | 838,422 | 65,000 an hour |
+| Time stalled, some and full | 1,705 s and 1,054 s | 2,468 s and 1,468 s | 4.4 % and 2.4 % of the time |
+| Processor time of `kswapd0` | 6,486 s | 8,893 s | 14 % of one core |
+| Slab, page tables, kernel stacks, vmalloc | 382, 97, 56 and 227 MB | 394, 101, 57 and 227 MB | |
+| Graphics buffers (dma-buf) | 492 MB in 587 buffers | 565 MB in 656 buffers | |
+| Programs ended by the kernel (`oom_kill`) | 5 | 6 | |
+| A program emptied the page cache (`drop_caches`) | 26 times | 32 times | |
+
+Those 4.8 hours were an evening of use, and an hour of them moved more than
+twice what an hour of the 41.6 hours before had moved.
+
+* `lmkd` ended a process 171 times in the 24.6 minutes that the event log
+  still held, seven a minute, and Android started 188 processes in the same
+  log. 169 of the kills have reason 3, and the last eight came with 52 to
+  53 % of the swap free: the limit of 1.9 GB of free swap again, which a
+  zram of 3.5 GB reaches with 1.7 GB in swap. Eight packages make up 90 of
+  the kills, each ended 8 to 15 times. Seven of them are also among the
+  eight that Android started most often, 8 to 16 times each: what `lmkd`
+  ends, Android starts again, and it is ended again. The report does not
+  say how much of the rates in the table this loop makes.
+* zram had taken up to 714 MB of RAM at some moment of those hours: its
+  peak was 631 MB at the third look, and it held 321 MB at this one. The
+  kernel ended one more process itself in the same hours. At the 5 : 1 of
+  both looks, 714 MB are 3.5 GB of pages, all that this zram takes. How
+  well the pages of that moment could be packed is not known, so the peak
+  alone does not prove that the swap was full.
+* Every graphics buffer is open in a program; no driver holds one alone.
+  443 of the 565 MB are 97 buffers of 4,672 kB each, which is about what a
+  picture of the whole screen takes; that is a guess from the size. The
+  system's own interface (`com.android.systemui`) has 311 MB in 462
+  buffers open and the launcher 197 MB in 102. The compositor has 400 MB
+  open, and by the sums nearly all of that is the same buffers once more:
+  it shows what the programs hand it. So these two programs of One UI have
+  508 of the 565 MB, and with that most of the 430 MB that the phone had
+  more than an hour after a restart; that report did not say who had the
+  135 MB of then. The kernel only hands the memory out. Whether the two
+  give it back when they are started again has not been tried, and which
+  windows the buffers are for the report of version 4 does not say.
+  Memory that cannot be swapped takes the place of memory that can, and
+  that goes to swap or is read from flash again. An hour after a restart
+  this system had 1.4 GB in swap, 0.3 GB less than a zram of 3.5 GB may
+  hold before this `lmkd` starts, and the buffers grew by more than that.
+  So they may be what takes the phone from smooth to stuttering within a
+  day: that fits the numbers, and no report has shown it.
+* The phone was awake for 46.4 of the 46.5 hours. That is what its
+  processors counted, next to the uptime; a processor that was switched off
+  for a while counts less, so the number can be too low, not too high. The
+  phone as good as never slept in two days. The report of version 4 does
+  not say why. Nothing that this project added to the kernel holds a wakeup
+  source, by its code; that has not been measured either. Version 5 of the
+  script has a part about sleep.
+* The kernel log had no line that names who emptied the page cache. The
+  kernel writes one for each time until a program adds 4 to the number it
+  writes to `drop_caches`, and from then on none until the next start; and
+  this phone loses lines of the kernel log within minutes. What the 32
+  times dropped is small next to the rest: the page cache was 0.6 to 1 GB
+  each time the script looked, and a drop cannot take more than is there.
+  If it was that size each of the 32 times, that is some 20 to 30 GB of
+  the 645 GB that were read from flash.
+
+### Swap-in and the CMA areas
+
+Part of the RAM is in CMA areas: 64 MB from the boot arguments, and an area
+for MediaTek's secure memory (protected video, wireless display, the
+trusted UI). For that one the device tree in the stock `vendor_boot.img` of
+A075FXXU1AYG5 asks for 320 MB and the one of these sources for 256 MB. The
+phone had 672 MB at the second and at the third look, so its CMA areas were
+736 MB, a fifth of its RAM, and at the third look its bootloader and its
+vendor partition were of that firmware. The size must be changed on the
+way to the kernel, by the overlay in the `dtbo` partition or by the
+bootloader; which of the two is not known.
+
+Until an owner wants such an area, its pages are lent out, but in this
+kernel version only for zero-filled pages of programs, the page cache
+(Samsung's addition) and zram. A page that is read back from swap is none
+of these. For it the free pages of the CMA areas do not count, and the page
+cache that a waiting program drops there does not help that program. Before
+the first look the phone had read 65 million pages back from swap.
+
+Google changed this for the Android 13 branch of the same kernel version:
+"ANDROID: cma: allow to use CMA in swap-in path" (`3e591c63b137` in
+`android13-5.10`), written for swap-in that fails while plenty of CMA is
+free. The Android 12 branch, which this kernel is from, never got it. Here
+it is, with a switch.
+
+The price: when the owner takes its area, the pages in it are moved away,
+and there can now be more of them, so that can take longer. That is the
+case for zero-filled pages already. With `N`, no new page from swap goes to
+a CMA area; those that are there stay until they are reclaimed or moved.
+
+### kswapd on all cores
+
+`CONFIG_KSWAPD_CPU` is a mask of the cores `kswapd` may use. Its default is
+`0x3F`, the six Cortex-A55, and Samsung's configuration for this phone does
+not set it. Most of what the thread does here is compressing pages for
+zram, which a Cortex-A55 does more slowly than a Cortex-A76, and what it
+does not free in time, programs free themselves while they wait.
+`a17_defconfig` sets `0xFF`, all eight cores. Where the thread runs is then
+up to the scheduler. Energy-aware scheduling should keep it on a slow core
+while it has little to do; that is not verified on this phone.
+
+Samsung's kernel sources for the Galaxy A14 5G, which also has two fast and
+six slow cores, went the same way: the copies on GitHub have `0x3F` in the
+release for Android 13 and `CONFIG_KSWAPD_CPU=0`, no limit, in the one for
+firmware A146BXXUEDZG6.
+
+The price is power, and that `kswapd` shares the fast cores with the app in
+front. To see the cores and to set Samsung's mask until the next boot:
+
+    # grep Cpus_allowed_list /proc/$(pidof kswapd0)/status
+    # taskset -p 3f $(pidof kswapd0)
+
+With `ff` the second command gives the stock kernel the behaviour of this
+one, which is a way to try it before flashing.
+
+### The dump for a small page cache
+
+`mm/sec_mm/lowfile_detect.c` prints the memory state and one line for every
+process when the page cache is below 300 MB, at most once in 10 s. It does
+that inside memory reclaim, so `kswapd` or a waiting program does the
+printing, at the moment the phone is short of memory. It is debug output
+for the maker; `lowfile_dump` brings it back. The same dump at a kernel
+panic is unchanged.
+
+The line `alloc stall: ...`, which Samsung's code prints for an allocation
+that used more than 256 ms of processor time, has two more numbers at its
+end: the free memory and how much of it is in the CMA areas.
+
+### Where the kernel's own memory goes
+
+What the phone of the second look showed, 73 minutes after a restart, and
+what it would take to make each part smaller:
+
+| What | Size | To make it smaller |
+|---|---|---|
+| The code and data of the kernel image | 28 MB | Little can go: see "Changing the configuration" |
+| What the kernel sets up for 4 GB of RAM while it starts | 80 MB; 64 MB of it is an entry of 64 bytes for every 4 KB page | Fixed by the amount of RAM |
+| The 371 modules that were loaded | 37 MB | Other `vendor_boot` and `vendor_dlkm` images |
+| The tables for the size of zram | 8.75 MB for each GB: 35 MB for 4 GB, 70 MB for 8 GB | A smaller zram: RAM Plus |
+| The buffer for kernel traces | 11 MB | Done, see below: 0.6 MB |
+| 3,800 threads | 97 MB: a stack of 16 KB, a shadow call stack of 4 KB and 6 KB of bookkeeping for each | Fewer programs |
+| The page tables of the programs | 110 MB | Fewer programs |
+| The tables of the eBPF programs that Android loads | 51 MB | They come with the system |
+| The other slab caches | 340 MB, half of it for the mappings, files and directories of the programs | Fewer programs |
+
+The first five have a fixed size, and the kernel image and the modules
+decide the first and the third. What could be cut from those two is a few
+MB. The lower four follow what the system runs: the kernel holds about
+600 MB there, and none of it is a setting of the kernel.
+
+The tables of zram: the stock `zram.ko` sets aside 32 bytes for every 4 KB
+of its size at the moment the size is set, used or not (its
+`disksize_store()` multiplies the number of pages by 32), and the swap code
+another 3 bytes. With RAM Plus at 4 GB that is 70 MB before a single page is
+stored. With RAM Plus off the phone showed 32 MB for the first of the two.
+
+The buffer for kernel traces is one page for each core until something
+switches a trace event on. Then it grows to its full size and stays there.
+On the phone that had happened: 1.4 MB for each core, 11 MB in all.
+`CONFIG_CMDLINE` now has `trace_buf_size=64k`, which makes the full size
+64 KB for each core. A program that records a trace, `atrace` or Perfetto,
+sets the size it wants itself. What gets shorter is what the buffer keeps
+while nothing records, which a crash report of the vendor may include. On a
+running phone the same is done, until the next start, by
+
+    # echo 64 > /sys/kernel/tracing/buffer_size_kb
+
+and `tools/memreport.sh` shows the size under "trace buffers".
+
+Some RAM never reaches Linux, because the bootloader keeps it for the modem
+and other firmware: 400 MB on this phone. `tools/memreport.sh` shows all of
+these on the phone, the last one from Samsung's `/proc/memsize/reserved`.
+
+### Not done: the multi-gen LRU
+
+Google's newer page reclaim exists for the Android 13 branch of this kernel
+version. It adds about a kilobyte to `struct lruvec` and fields to `struct
+mm_struct` and `struct mem_cgroup`, all of which the stock modules were
+compiled against. The Android 12 interface has no room reserved in `lruvec`
+and 8 bytes in `mm_struct`, so the code would have to be rebuilt around
+that, not copied, and tried on a phone at every step. Samsung compiles it
+into its 5.15 kernels for the Galaxy A14 5G and S23 and leaves it switched
+off there (`CONFIG_LRU_GEN_ENABLED` is not set in the copies of those
+sources on GitHub).
+
+### Not done: passing over CMA pages in reclaim
+
+When memory is freed for the kernel itself, a page in a CMA area is of no
+use to it. Linux learned in 2023 to pass over such pages (`5da226dbfce3`,
+"mm: skip CMA pages when they are not available") and unlearned it in 2024,
+for 6.11 (`bfe0857c20c6`): with many CMA pages in a row, reclaim held the
+lock of its lists for a very long time while it passed over them, and
+machines locked up. With a fifth of the RAM in CMA areas this phone is such
+a machine.
+
+### What the kernel does not decide
+
+* The size of zram, and when apps are ended. One UI sets the size, and RAM
+  Plus adds to it: the phone above had 8 GB with it and 4 GB without.
+  Android's `lmkd` ends apps "because swap is low" when less than a share
+  of that size is free. The properties of the phone name 20 %
+  (`ro.lmk.swap_free_low_percentage`), 25 % and 35 % (Samsung's
+  `ro.slmk.*`) and a pair, `sys.lmk.slmk_16up_*`, that comes to 1.9 GB of
+  free swap. The kills of the third look fit only that pair, see "After a
+  day and a half": the size of zram less 1.9 GB is what may go to swap
+  before this `lmkd` ends apps for it. With RAM Plus at 4 GB that is
+  6.3 GB; the phone was slow with 3.2 GB in swap, and `lmkd` had no reason
+  of this kind to end anything. With a zram of 3.5 GB it is 1.7 GB, which
+  the system and what the user keeps running fill, and `lmkd` ends
+  whatever else starts. The source of Samsung's `lmkd` is not public: this
+  is read from its kills, not from its code. `cat /proc/swaps` shows the
+  size. zram needs 8.75 MB of tables for each GB of its size, see above,
+  and with zstd the phone kept 1.7 GB of pages in 363 MB.
+* Graphics buffers. Apps and the system get them from the dma-buf heaps,
+  which are stock modules. They are RAM that reclaim cannot free and that
+  cannot be swapped: 135 MB an hour after a restart, 492 MB at the third
+  look, 565 MB at the fourth. The report shows which programs have them
+  open: at the fourth look 508 MB were with the system's own interface and
+  the launcher, see "Five hours later".
+* `vm.swappiness` and `vm.extra_free_kbytes`. One UI writes them, whatever
+  the kernel starts with: 145 and 74940 at the first look, 130 and 74940 at
+  the second. The two dirty ratios read 0 at the second look: a limit in
+  bytes had been written to `vm.dirty_bytes` and `vm.dirty_background_bytes`
+  in their place, which the report shows as well now.
+* The size of the CMA areas. It comes from the device tree, see above.
+* A program that empties the page cache. `drop_pagecache` in `/proc/vmstat`
+  counts how often one wrote to `/proc/sys/vm/drop_caches`: three times in
+  the 73 minutes of the second look, 26 times in the 41.6 hours of the
+  third, 32 times in the 46.5 hours of the fourth. What it drops has to be
+  read from flash again when it is needed, on top of what reclaim drops;
+  on this phone that was the smaller part by far, see "Five hours later".
+  The kernel log names the program, as `<name> (<pid>): drop_caches: 1`,
+  until a program adds 4 to the number it writes, and the report shows
+  these lines while the log still has them; on this phone it loses them
+  within minutes.
+* Whether the phone sleeps. Android sends the kernel to sleep when nothing
+  holds a wake lock, and a driver or a wakeup source can stop each try. At
+  the fourth look the phone had been awake for all but a few minutes of two
+  days. On a phone that does not sleep, what runs in the background runs
+  through the night as well.
+* The stock module `trace_mmstat.ko` collects memory numbers for a trace
+  once a second, also when nobody traces, and walks all processes for it.
+  This stops it until the next boot:
+
+      # for f in meminfo vmstat buddyinfo proc; do echo 0 > /sys/module/trace_mmstat/parameters/${f}_switch; done
+
+### Looking at the result
+
+`tools/memreport.sh` prints the memory state as text. Copy it to the phone
+and run it in a root shell, once after a restart and an hour of use, and
+once when the phone has been in use for a day:
+
+    # sh /sdcard/Download/memreport.sh > /sdcard/Download/memreport.txt
+
+The summary comes first. It has the numbers of the tables above for an
+hour in which the phone was awake, which is what to compare between two
+kernels or two settings: the waits for memory, the share of reclaim that
+programs did themselves, and the time stalled. A report of version 3 or
+older counts hours of uptime, nights included; version 4 takes the hours
+awake from what the processors counted, version 5 from the clock of the
+kernel that stands still in sleep. The summary also shows how much RAM
+zram holds and the most it ever held, how much was read from flash and how
+much of it a second time, how many processes and threads were started, and
+how the memory that the kernel holds is divided.
+
+Below the summary, what changes from hour to hour is at the top:
+
+* The programs that `lmkd` ended, from the event log: how many and in how
+  many minutes, by reason, which ones most often, and for the last ones the
+  `oom_score_adj` and the free swap at that moment. Next to them the
+  processes that Android started in the same log, with what each of the
+  most frequent ones was started for, the free swap now and what the
+  properties give `lmkd` to compare it with.
+* Sleep, from version 5 on: how long the phone was asleep since its start,
+  how often the kernel went to sleep and how often a try failed, at which
+  step and device, what ended the last sleep, the wakeup sources of the
+  kernel that were held the longest, and what Android holds: the wake locks
+  of the programs at this moment, and for how long it held its own blockers
+  in all. While Android holds one of those it does not send the kernel to
+  sleep, and the counts of the kernel do not move.
+* The lines of the kernel log about memory.
+* The graphics buffers: how many of which size, the programs that have the
+  most of them open, each with its largest kinds, and the buffers that no
+  program has open any more. From version 5 on also the names of the
+  buffers. Android asks for the buffers of a window under a name that holds
+  the name of the window, and the kernel of MediaTek lets the graphics
+  library pass that name on to the buffer; where it does, the report says
+  which windows the memory is for. A number in a name is shown as `N` and
+  the name ends after the first `#N`, so that the buffers of a window that
+  was opened again and again add up.
+* Swap, the counters, and the 25 largest programs. Each has its part of
+  the pages that it shares with others next to the plain numbers: all apps
+  share the pages of the zygote, in RAM and in swap, and `VmRSS` and
+  `VmSwap` count such a page in full for every one of them.
+
+The settings follow, and what is the same after every start is at the end:
+the boot arguments about memory, the modules, the trace buffers and what is
+reserved before Linux starts. The last line is `== end of the report ==`.
+A report without it lost its end on the way, as the first two reports
+from the phone did; `tail -n 1` on the phone shows whether it was whole
+there.
+
+The script only reads; for the names of the apps that were ended it reads
+the list of packages of Android, and for the wake locks it asks Android
+(`dumpsys`). The report contains the names of the programs that use the
+most memory, of those `lmkd` ended and of those that hold a wake lock, and
+the names of windows, which is worth knowing before it is passed on. With
+debugfs mounted it also shows how much of each CMA area its owner has
+taken. Where debugfs is not mounted, this mounts it until the next start:
+
+    # mount -t debugfs debugfs /sys/kernel/debug
+
+`tools/memreport_test/run.sh` runs the script on the PC against four
+made-up copies of `/proc` and `/sys`: one with the counters of the first
+look above, and one each with the files of the second, the third and the
+fourth. It compares the summary with numbers worked out by hand, and for
+the third copy also what the script makes of the kills in the event log of
+that phone. No report from the phone has the part about sleep or the names
+of the buffers yet: the files and the output of Android that the test
+feeds it for those are written from the sources of this kernel and from
+what Android's programs are known to print, not from the phone. Whether
+the buffers of that phone have names at all is not known. With the build
+tools of "Build" in place it also runs it with toybox and one-true-awk,
+the tools of Android, and with `mksh`, the shell of Android, when that is
+installed.
+
 ## CPU overclock
 
 The kernel image contains code (`CONFIG_HELIOZ_CPU_OC`,
@@ -385,15 +830,16 @@ modules: nothing has to be installed besides the kernel image.
 
 | Cluster | Stock | Accepted up to | After boot |
 |---|---|---|---|
-| `little`: Cortex-A55, cpu0-5 | 2.0 GHz | 2.8 GHz | stock |
-| `big`: Cortex-A76, cpu6-7 | 2.2 GHz | 3.2 GHz | stock |
+| `little`: Cortex-A55, cpu0-5 | 2.0 GHz | 3.5 GHz | stock |
+| `big`: Cortex-A76, cpu6-7 | 2.2 GHz | 3.5 GHz | stock |
 
-**This code was compiled but never run on a phone.** The limits in the
-table are what the code accepts, not frequencies the SoC is known to reach:
-they are 40 % and 45 % above stock, and published overclocks of the MT6789
-are in the range of 2.4 to 2.5 GHz. That is why the kernel starts at stock
-and the frequency is set at run time: a value that does not work then costs
-one restart instead of a phone that no longer boots.
+**Only the first version of this code has run on a phone; the measuring
+described below has not.** The limits in the table are what the code
+accepts, not frequencies the SoC is known to reach: they are 75 % and 59 %
+above stock, and published overclocks of the MT6789 are in the range of 2.4
+to 2.5 GHz. That is why the kernel starts at stock and the frequency is set
+at run time: a value that does not work then costs one restart instead of a
+phone that no longer boots.
 
 ### How it works
 
@@ -406,8 +852,38 @@ shared memory, and the same row in the driver's table so that cpufreq and
 apps show the new frequency. The row is only written while the cluster is
 on another row. Only this one row can change; the others stay stock.
 
-Whether the firmware of the A07 takes the new row is the first thing to
-find out. `status` shows it.
+The firmware has the last word. Its heat and power control can run a
+cluster slower than the row the kernel asks for, and cpufreq does not see
+that: `scaling_cur_freq`, and every monitor that reads it, shows the row
+that was asked for, not the clock. An overclocked row that the firmware
+does not run is worse than none. A cluster that is held back, or limited,
+falls to the next row of the table, and that row is slower than the stock
+top row was: 1.9 instead of 2.0 GHz, 2.1 instead of 2.2 GHz.
+
+So the kernel measures the clock itself, by timing a short loop on a core,
+and acts on the result:
+
+* A frequency written to `little_khz` or `big_khz` is tried at once. If the
+  cores do not reach it, the write fails and the row is what it was before.
+* A cluster that works on its top row is measured once a second. An
+  overclocked row that brings less than 2 % over the stock frequency is
+  replaced by the stock row. If a cluster runs below its stock frequency,
+  the overclocked rows of both clusters are replaced: the heat is shared.
+* The stock row also goes in, without measuring, while a frequency limit is
+  in force that allows the stock top frequency and not the new one. Such a
+  limit used to mean "the top row may be used".
+* A row that was taken out is tried again after 30 seconds. Each try that
+  fails doubles the wait, up to 8 minutes. Meanwhile `cpuinfo_max_freq`
+  shows the stock frequency, and `status` says what is going on.
+
+Measuring takes one core for about 0.1 ms, eight times a second, and only
+while the cluster is under load on its top row.
+
+On the one phone that has reported, the firmware put a changed row into the
+PLL: with 2800 and 3000 MHz set and both clusters on their top row, the PLL
+registers read 2.8 and 3.0 GHz. What the cores made of it has not been
+measured, and nothing is known about higher frequencies. The reports are in
+"If the phone is slower with an overclock" below.
 
 ### Using it
 
@@ -417,7 +893,9 @@ Root shell, parameters in `/sys/module/helioz_cpu_oc/parameters/`:
 |---|---|
 | `little_khz`, `big_khz` | Frequency of the top row in kHz. `0` = stock. Rounded down to a MHz. |
 | `little_uv`, `big_uv` | Lowest voltage of the top row in µV. `0` = the firmware decides (default). See "Voltage". |
-| `status` | Read only: what is set, and what the hardware reports. |
+| `check` | `Y` (default): measure the clock and act on it, as described above. `N`: keep a frequency whatever the cores do. |
+| `status` | Read only: what is set, what was measured, and what the hardware reports. |
+| `log` | Read only: the newest 16 messages of this code, with their age. The kernel log loses them quickly. |
 
     # cd /sys/module/helioz_cpu_oc/parameters
     # cat status
@@ -434,35 +912,153 @@ Go up in steps of 100 MHz and put load on the phone for a few minutes after
 each step. A frequency that is too high shows as a freeze, a sudden restart
 or apps that crash; after the restart the phone is at stock again.
 
-A write that is refused changes nothing. The error is `ERANGE` for a value
-above the accepted maximum or below stock, and `EBUSY` if the cluster could
-not be moved off its top row in time (try again). `status` keeps the number
-in `last request` (0 = done, -34 = `ERANGE`, -16 = `EBUSY`).
+A write that is refused changes nothing: the row is what it was before.
+`status` keeps the number in `last request` (0 = done).
+
+| Error, as the shell prints it | `last request` | Meaning |
+|---|---|---|
+| `ERANGE`, "Math result not representable" | -34 | Above the accepted maximum or below stock. |
+| `EBUSY`, "Device or resource busy" | -16 | The cluster could not be moved off its top row in time, or the phone is about to suspend. Try again. |
+| `EREMOTEIO`, "Remote I/O error" | -121 | The cores did not reach the frequency. `status` (`not taken`) and the kernel log say what they ran at. |
+| `EAGAIN`, "Try again" | -11 | A frequency limit between the stock frequency and the new one is in force; `status` names it. Remove the limit, then write again. |
 
 The lines of `status` that matter, for each cluster:
 
-* `top row set to` is what was asked for.
+* `top row set to` is what the table holds now.
+* `stock row for now, ... kHz waits: ...` appears while a row is taken out.
+  It gives the reason, either what the firmware ran the cluster at or the
+  limit that is in the way, and the time until the next try.
 * `csram row 0` is what the shared table holds.
-* `now: row N asked for, cpu clock ... kHz, vproc.. ... uV` is what the
-  hardware does at that moment: the clock is worked out from the PLL
-  registers, the voltage is read from the regulator. To read it while the
-  cluster is on its top row, hold it there for the moment:
-
-      # cd /sys/devices/system/cpu/cpufreq/policy6
-      # cat cpuinfo_max_freq > scaling_min_freq
-      # cat /sys/module/helioz_cpu_oc/parameters/status
-      # cat cpuinfo_min_freq > scaling_min_freq
-
-  (`policy6` is the big cluster, `policy0` the little one.) If the clock
-  shows the new frequency, the firmware follows the row. If it stays at the
-  stock frequency although row 0 is asked for, the firmware does not use
-  the row, and the new number is display only.
+* `now: row N asked for, cores measured at about ... kHz, pll ... kHz,
+  vproc.. ... uV` is the moment of the reading: the row cpufreq asks for,
+  the clock as measured on a core, the clock as the PLL registers have it,
+  and the voltage of the regulator.
+* `top row under load: about ... kHz with ... kHz set, N s ago` is the mean
+  of the last four measurements that were taken while the cluster worked on
+  its top row. This is the number to compare with the frequency that was
+  set. `when ... kHz was set the cores reached about ... kHz` is the look
+  that was taken when the value was written. `note: nobody has seen the
+  cores run at ... kHz yet` means neither has happened: the row was not in
+  use since it was set.
+* `note: the clock cannot be measured yet` means that the timing loop is
+  not calibrated. That is done on two stock rows when the first frequency
+  is set, and the two results have to agree; they do not while the firmware
+  holds the cluster back. It is tried again once a minute under load. Until
+  it works, a frequency is kept unmeasured.
+* `firmware heat control: limit, running, row limit, hottest core; target,
+  power budget` are the values the firmware's heat control publishes for
+  the cluster, as it writes them; -1 means that it has not set one.
 * `note: a limit of ... kHz keeps the top row out of use` appears when a
-  frequency limit is below the new top frequency. `scaling_max_freq` and
-  the next section explain most cases.
+  frequency limit is below the top row. `cpufreq: ... limits` shows the
+  limits that are in force.
+* `highest frequency allowed: scaling_max_freq says ... kHz, all requests
+  together ... kHz` splits that limit: the first number is what programs
+  wrote to `scaling_max_freq`, the second is the lowest of all requests,
+  those of kernel drivers included.
+* `... kHz at most was asked for N s ago ...` names who asked for a limit
+  below the top row: the program that wrote `scaling_max_freq`, or for a
+  driver the function that made the request. The line goes when the limit
+  is lifted.
+* `not taken: ...` follows a request that failed with -121 or -11.
 * `firmware values replaced` counts how often the firmware had written its
   own values back and the kernel put the row in again before using it.
 * `table kHz/uV` is the whole table of the firmware, with its voltages.
+
+### If the phone is slower with an overclock
+
+There are three different reasons, and `status` tells them apart. Read it
+while the benchmark runs, in this order.
+
+**1. A frequency limit keeps the top row out.** Then the cluster is on its
+second row at best, and that row is slower than the stock top row.
+
+    cpufreq: 1900000 kHz, limits 1900000 - 1900000 kHz
+    note: a limit of 1900000 kHz keeps the top row out of use
+    highest frequency allowed: scaling_max_freq says 1900000 kHz, all requests together 1900000 kHz
+    1900000 kHz at most was asked for 12 s ago through scaling_max_freq, by some-daemon (pid 812)
+
+The last two lines say whose limit it is. If `scaling_max_freq says` is the
+low number, a program wrote it there, and the line below names the program.
+If only `all requests together` is low, a kernel driver asked for it, and
+the line below names the function (`... by a driver ... in`). The overclock
+has no part in a limit below the stock frequency: the stock table would be
+held at the same row.
+
+**2. The chip is too hot.** `/sys/kernel/thermal/cpu_info` ends with the
+hottest core of each cluster in m°C, `/sys/kernel/thermal/ttj` is the
+temperature the firmware keeps the chip below. A chip at that temperature
+is slowed down whatever the table says, and a higher voltage is the fastest
+way to get there: at the same frequency the power goes up with the square
+of the voltage. 187.5 mV more on a row of 812.5 mV is about 50 % more
+power. Compare `voltage: ... uV at boot` with the voltage of row 0 in
+`csram row 0`; `/proc/eem/eem_offset`, where it exists, shows an offset that
+was set.
+
+A benchmark that runs for minutes does not measure the clock. It measures
+how much heat the phone gets rid of, and how much work the chip does for
+that heat. An overclock can make the first seconds faster. After them every
+extra millivolt lowers the result. The two ways to more voltage (see
+"Voltage") differ here. `little_uv` / `big_uv` raise the top row alone. An
+`eem_offset` is one number for a cluster, and the firmware is meant to add
+it to every row, also to the ones the chip is sent down to when it is hot.
+If it does, the chip does less work for the same heat on every row, and at
+the heat limit it is slower than with the stock table. `table kHz/uV` shows
+whether it does: write down the voltages of the rows below the top one
+after a restart, set the offset, and look again.
+
+**3. The firmware does not run the row.** That is what the measuring is for
+(`check=Y`): the frequency is not taken, or the stock row comes back while
+the firmware does not deliver:
+
+    big: 3000000 kHz asked for, the cores run at about 2075000 kHz; top row back to 2200000 kHz
+    little: stock row for 30 s: the firmware runs big at about 2070000 kHz, its stock top row is 2200000 kHz
+    little: stock row for 30 s: of 2800000 kHz the cores get about 2010000 kHz, the stock row gives 2000000 kHz
+    big: stock row for 30 s: a limit of 2200000 kHz is in force, it lets the stock top row through and not 3000000 kHz
+    little: top row at 2800000 kHz again
+
+These messages go to the kernel log, which this phone overwrites within
+minutes. The newest 16 of them stay in `log`:
+
+    # cat /sys/module/helioz_cpu_oc/parameters/log
+
+None of this makes the firmware deliver more. It makes sure that an
+overclock the firmware does not run costs nothing compared with stock, and
+it shows what the cores get. If a frequency is refused, go down in steps of
+100 MHz until one is taken and stays in under load.
+
+What to send when something is unclear, taken while the benchmark runs:
+
+    # cd /sys/module/helioz_cpu_oc/parameters
+    # cat status log
+    # cat /sys/kernel/thermal/cpu_info /sys/kernel/thermal/is_cpu_limit /sys/kernel/thermal/ttj
+    # cat /proc/eem/eem_cur_volt /proc/eem/eem_offset /proc/eem/eem_setclamp
+
+The last line only where `/proc/eem` exists. `cat: log: No such file` means
+that the kernel on the phone is older than this text.
+
+Three reports from one phone so far, all with 2800 / 3000 MHz set, a CPU
+benchmark below its stock result, and the first version of this code, which
+did not measure and had no `log`:
+
+* A screenshot.
+* `status` with both clusters on their second row, under a frequency limit
+  of 1.9 / 2.1 GHz. The owner had set that limit by hand. It is what case 1
+  looks like and says nothing about the overclock. The cores were at 94 and
+  96 °C with a target of 95 °C.
+* `status` without a limit, from a benchmark run: both clusters asked for
+  their top row, the PLL registers read 2.8 and 3.0 GHz, and the hottest
+  cores were at the target of 95 °C.
+
+In both, row 0 was 187.5 mV above its voltage at boot (812.5 and 762.5 mV).
+That is 30 steps, the most `eem_offset` took until now.
+
+The third report looks like case 2: a chip at its heat target, on a top row
+where the same work costs about half as much energy again as at the boot
+voltage. A chip at its heat limit has a fixed amount of heat to spend, so
+that can put a long benchmark below its stock result by itself. It is not
+proof. **How fast the cores ran on the top rows, and how much of the time
+the firmware kept them off, has not been seen**: that takes the measuring
+and `log`, which have not run on a phone yet.
 
 ### What changes besides the frequency, and what does not
 
@@ -472,15 +1068,15 @@ The lines of `status` that matter, for each cluster:
 * A program that writes the stock top frequency into `scaling_max_freq`
   means "no limit". Such a value is moved up to the new top frequency, also
   when it is written again later. Every other limit is respected as it is.
+  A limit between the stock frequency and the new one puts the stock row
+  back for as long as it is in force.
 * With the battery at 15 % or less, MediaTek's power budget manager (PBM)
-  limits the CPU frequency. Its highest limit is the stock top frequency,
-  which is now below the top row, so the top row is not used then. This is
-  left as it is on purpose: the budget is worked out with the power of the
-  stock row.
-* Heat limits are applied inside the firmware. How they treat a changed top
-  row is not known; a limit that keeps the row out shows in `status` as a
-  clock below the new frequency while row 0 is asked for. A faster row is
-  hotter in any case.
+  limits the CPU frequency. Its highest limit is the stock top frequency.
+  While PBM limits, the stock row is back and the phone runs as stock: the
+  budget is worked out with the power of the stock row.
+* Heat limits are applied inside the firmware and cpufreq does not see
+  them. How they treat a changed top row is not known; that is what the
+  measuring is for. A faster row is hotter in any case.
 * For a suspend the stock row is put back and the cluster stays below it;
   after wake-up the row is written again before its first use.
 * After a change at run time, `stats/time_in_state` and Android's per-app
@@ -490,23 +1086,56 @@ The lines of `status` that matter, for each cluster:
 
 ### Voltage
 
-A higher frequency needs a higher voltage at some point. Each row of the
-firmware's table carries a voltage, and `little_uv` / `big_uv` raise the
-voltage field of the top row; the firmware's own value stays whenever it is
-higher. Accepted are values from the stock voltage of the row up to 100 mV
-above it (`CONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV`) and never more than 1.2 V.
-`status` prints the stock voltage and the range.
+A higher frequency needs a higher voltage at some point. There are two ways
+to it. Both count in steps of 6.25 mV, and they do different things.
+
+**The top row alone: `little_uv` / `big_uv`.** Each row of the firmware's
+table carries a voltage, and these parameters raise the voltage field of
+the top row; the firmware's own value stays whenever it is higher. The rows
+below are not touched. Accepted are values from the voltage the
+row had at boot up to 437.5 mV above it (70 steps,
+`CONFIG_HELIOZ_CPU_OC_MAX_BOOST_UV`) and never more than 1.2 V; on the A07,
+with 812.5 and 762.5 mV at boot, that is 1.2 V for both clusters. `status`
+prints the voltage the row had at boot and the range. The firmware changes
+the voltages of its table at run time; `csram row 0` and `table kHz/uV`
+show them as they are now.
 
 **It is not known whether the A07 firmware uses this field or only reports
-its voltages there.** Compare the regulator voltage in `status`, with the
-cluster on its top row, before and after a change. If `firmware values
-replaced: ... voltage` keeps counting, the firmware overwrites the field
-and the setting cannot be relied on. More voltage means more heat and wears
-the SoC out faster; the limits catch a typing error, they say nothing about
-what the chip tolerates.
+its voltages there.** Find out before a frequency depends on it: after a
+restart, with no `eem_offset` set, at the stock frequency, and with a value
+a little above `voltage: ... uV at boot`:
 
-`eem_offset` (see "Runtime tunables") is a second way to more voltage. It
-needs `cpuhvfs.ko` and is just as unverified on this phone.
+    # echo 0 > little_khz
+    # echo 900000 > little_uv
+    # cat status          (while all cores are busy)
+
+With `row 0 asked for` in the line `now:`, `vproc11` (little; `vproc12` for
+big) has to show the value. If it shows the voltage from boot, the firmware
+does not use the field, and a frequency that needs this voltage would
+freeze the phone. If `firmware values replaced: ... voltage` keeps
+counting, the firmware overwrites the field and the setting cannot be
+relied on.
+
+**The whole cluster: `eem_offset`** (see "Runtime tunables"; needs
+`cpuhvfs.ko`). It is one number for a cluster, which the kernel hands to
+the firmware. On the phone of the reports row 0 of both clusters was
+187.5 mV above its voltage at boot, which is what 30 steps give, so the
+firmware appears to take an offset there. Its price is in "If the phone is
+slower with an overclock", case 2. MediaTek accepts 30 steps; here up to 70
+are passed on to the firmware. Whether the firmware takes more than 30 is
+not known. After a write, read the file back and look at `table kHz/uV` in
+`status`: the voltages there are what counts. If they stop following, the
+firmware has a ceiling of its own. `eem_setclamp` may move it. In
+MediaTek's EEM code for the GPU, the one of this kind that can be read, the
+offset is added to every row, and a row never goes above its voltage in
+the unadjusted table plus the clamp; whether the CPU firmware does the same
+is not known.
+
+More voltage means more heat and wears the SoC out faster. The limits catch
+a typing error, they say nothing about what the chip tolerates. 70 steps
+are 437.5 mV: 1.25 V on a little cluster whose top row has 812.5 mV at
+boot, which is 2.4 times the power at the same frequency. No value above 30
+steps has run on a phone.
 
 ### Values from boot
 
@@ -519,7 +1148,9 @@ these lines of `a17_defconfig`:
     CONFIG_HELIOZ_CPU_OC_BIG_BOOT_UV=0
 
 They are applied when the cpufreq driver is loaded, in the first seconds of
-every boot, before anything reads the frequency table. **If the phone
+every boot, before anything reads the frequency table. They are not
+measured at that moment; the checks begin with the first load on the top
+row. **If the phone
 cannot run at a built-in value, it does not get through boot any more**;
 the way out is to flash the previous boot image from download mode.
 
@@ -541,20 +1172,361 @@ restart always begins at stock unless boot values are built in. With
 compiles `helioz_cpu_oc.c` for the PC (needs gcc) and runs it against a
 simulated firmware table, cpufreq core and governor. It checks the logic:
 which bits of the table change and when, that the top row is never written
-while a cluster is on it, what cpufreq is told, and that nothing is touched
-while no value is set. It says nothing about what the real firmware does
-with a changed row.
+while a cluster is on it, what cpufreq is told, that nothing is touched
+while no value is set, and what happens when the simulated firmware runs a
+cluster slower than the row that is asked for. The scenario `ceiling`
+goes to the highest frequency and voltage the configuration accepts; it is
+run a second time with the values of `a17_defconfig`. How the simulated
+firmware holds back is an assumption. The test says nothing about what the
+real firmware does with a changed row, or the chip with 3.5 GHz.
+
+## GPU overclock
+
+`mtk_gpufreq_mt6789.ko` can raise the frequency and the voltage of the
+fastest GPU operating point while the phone runs. This is a module of
+`vendor_dlkm`: the rebuilt module has to be on the phone (see "Installing
+rebuilt modules"). The kernel image alone does nothing to the GPU.
+
+| | In MediaTek's table | Accepted up to | After boot |
+|---|---|---|---|
+| Frequency of the top row | 1100 MHz | 2000 MHz | as in the table |
+| Voltage of the top row | 900 mV, or less where the fuses of the chip say so | 1100 mV | as in the table |
+| Voltage of all rows | | 200 mV more, 125 mV less | as in the table |
+
+**None of this has run on a phone.** The limits are what the code accepts,
+not what the GPU is known to reach: 2000 MHz is 82 % above the top row, and
+1100 mV is 200 mV above the highest voltage MediaTek signed off for it. The
+one hint in this repository is on its older branches `main`,
+`gpu-oc-perm-ksu` and `gpu-oc2`: they build 1209 or 1212 MHz at 900 mV into
+the table, with the comment "validated live". That is why the module starts
+with the table as it is and takes the values at run time: one that does not
+work then costs a restart instead of a phone that no longer boots.
+
+### How it works
+
+On this phone the kernel sets the clock and the voltage of the GPU itself
+(`gpueb-support = <0>` in the device tree of the stock `vendor_boot`). The
+driver has a table of 45 operating points, called rows here, from 1100 MHz
+(row 0) down to 390 MHz. The GPU governor, GED, asks for a row. The driver
+then sets the PLL of the GPU, through MediaTek's frequency hopping, which
+the MCUPM firmware carries out, and the two regulators of the PMIC, VGPU
+and VSRAM_GPU.
+
+`oc_khz` and `oc_uv` change row 0 and nothing else. The other 44 rows keep
+their frequency, and their voltage unless `volt_offset_steps` moves all
+rows. Whatever the three are set to, the driver sees to it that:
+
+* VGPU does not go above 1100 mV or below 550 mV.
+* VSRAM_GPU is never below VGPU and never more than 200 mV above it, which
+  is MediaTek's rule for the two. Between rows that are further apart, both
+  go in steps of 200 mV. The stock driver steps from row to row for this and
+  would not come back from a top row that is more than 200 mV above the
+  next one.
+* The voltage rises before the frequency does and falls after it.
+* The PLL stays in the range that MediaTek's comment gives for it, a VCO of
+  1.5 to 3.8 GHz. Up to 1900 MHz that is the divider the upper rows use
+  anyway; from there to 2000 MHz it is the divider by 1, which the stock
+  driver never uses.
+* A PLL that does not take a frequency costs the overclock and nothing
+  else. The firmware carries out the hop, and whether it has limits of its
+  own is not known. The stock driver stops the kernel when the PLL is not
+  where it should be. For the overclocked row this driver looks first: if
+  the PLL is still at the frequency it had, the row goes back to the table
+  values and `oc_status` says `the PLL did not take ... kHz`.
+
+### Using it
+
+Root shell, parameters in `/sys/module/mtk_gpufreq_mt6789/parameters/`:
+
+| Parameter | Meaning |
+|---|---|
+| `oc_khz` | Frequency of the top row in kHz, 1100000 to 2000000. `0` = as the table has it (default). Rounded down to a MHz. |
+| `oc_uv` | Voltage of the top row in µV, from the voltage the row has by itself up to 1100000. `0` = the row's own (default). Rounded up to a step of the PMIC, 6.25 mV. |
+| `volt_offset_steps` | Moves the voltage of every row, in steps of 6.25 mV: -20 to 32, `0` = as the table has it (default). No row goes below 550 mV or above 1100 mV. |
+| `oc_status` | Read only: the top row, where the GPU is now, and how much it uses the top row. |
+
+    # cd /sys/module/mtk_gpufreq_mt6789/parameters
+    # cat oc_status
+    top row: 1100000 kHz, 856.25 mV (without oc_khz and oc_uv: 1100000 kHz, 856.25 mV)
+    accepted: oc_khz 1100000 to 2000000, oc_uv 856250 to 1100000
+    now: row 32, 700000 kHz, 662.50 mV, GPU off
+    highest row allowed: 0 (no limit)
+    since the last change: GPU on 0 ms, on the top row 0 ms, went there 0 times
+    # echo 1150000 > oc_khz
+    # cat oc_status
+
+The numbers above are from the test, for a chip whose fuses give the top
+row 856.25 mV. The first line of your phone shows what its chip has.
+
+* `top row` is what row 0 holds now, and what it would hold without the two
+  parameters. The second voltage already contains `volt_offset_steps`.
+* `now` is the row the GPU is on, with the frequency and the voltage as the
+  driver read them back from the PLL register and the regulator when it
+  last set them. `GPU off`: the GPU is powered down, as it often is between
+  frames; the values are the last ones.
+* `highest row allowed` is the limit that the heat and battery limiters put
+  on the GPU, with the name of the limiter. Any number above 0 means that
+  the top row is out of use for now.
+* `since the last change` counts from the last write that changed a value:
+  how long the GPU was powered, how long of that on row 0, and how often it
+  went to row 0. Run a benchmark and read it again: this is the share of
+  the run that the overclocked row was in use.
+
+Go up in steps of 25 to 50 MHz and load the GPU for a few minutes after
+each one, with a benchmark or a game. A frequency that is too high shows as
+wrong pictures (flickering triangles, missing textures), apps that close, a
+freeze or a restart. After a restart everything is as the table has it.
+When a frequency stops working, `oc_uv` can give the row more voltage; go
+in steps of 25 mV (25000). The voltage the row has by itself can be below
+900 mV, because the fuses of the chip trim it for 1100 MHz. The older
+branches ran their 1209 and 1212 MHz at the full 900 mV, which is
+`echo 900000 > oc_uv`.
+
+The power the GPU turns into heat grows with the frequency and with the
+square of the voltage: 1300 MHz at 1000 mV is about 1.5 times the power of
+1100 MHz at 900 mV, 2000 MHz at 1100 mV would be 2.7 times. More voltage
+also wears the chip out faster. The limits catch a typing error; they say
+nothing about what the chip tolerates, or about the current the regulator
+can deliver.
+
+A write that is refused changes nothing:
+
+| Error, as the shell prints it | Meaning |
+|---|---|
+| `EINVAL`, "Invalid argument" | Not a number, outside the range, or below what the row has by itself. |
+| `ERANGE`, "Math result not representable" | The GPU was on the top row and the PLL did not take the frequency. |
+| `EBUSY`, "Device or resource busy" | One of MediaTek's debug nodes holds the GPU at a fixed row or frequency. |
+| `EOPNOTSUPP`, "Operation not supported on transport endpoint" | The device tree hands the GPU clock to the GPUEB firmware. Not the case on the A07. |
+
+`echo 0` into a parameter takes it back at once.
+
+### What else to know
+
+* GED copies the table once, when it starts, and keeps 1100 MHz for the top
+  row in its copy. It asks for rows by number, so the top row is the
+  overclocked one whenever it asks for it, and its usual way of choosing,
+  from the time a frame took, picks the top row in the same cases as
+  before. Its fallback, which goes by load alone, works out when to leave
+  the top row from the two frequencies in its copy. With an overclock it
+  leaves too early, finds the next row too slow and comes back, so at loads
+  somewhat below full the GPU can swing between rows 0 and 1. In
+  `oc_status` that shows as many visits with little time. From 95 % load on
+  it stays on the top row.
+* `/sys/kernel/gpu/gpu_clock` and `gpu_freq_table` read the driver's table
+  and show the new frequency. `/sys/kernel/ged/hal/current_freqency` shows
+  GED's copy.
+* `cat /proc/gpufreqv2/gpufreq_status` has `FmeterFreq`: the output of the
+  PLL as the frequency meter of the SoC measures it. That is the clock the
+  GPU gets, not what the GPU makes of it.
+* The heat and battery limiters name a frequency or a power budget, and
+  the driver turns it into a row with the table as it is now, so they keep
+  working. An overclocked row counts with its higher power and is the first
+  one they take away. "No limit" from the heat side arrives as 1100 MHz,
+  the top of its own list, and still means row 0.
+* The three values are ordinary module parameters. Given when the module is
+  loaded they are in the table from the start, GED's copy included; a value
+  that is out of range is then left out, with a line in the kernel log,
+  instead of keeping the module from loading. Nothing in this repository
+  sets them at load time. **A phone that cannot run at a value it gets
+  while booting does not get through boot.**
+
+### MediaTek's debug node
+
+`/proc/gpufreqv2/fix_custom_freq_volt` belongs to the stock driver. Writing
+a frequency in kHz and a voltage in units of 10 µV, for instance
+`1200000 95000`, puts the GPU there and keeps it there, without the governor,
+until `0 0` is written. It is the quickest way to find out what the GPU
+does at one frequency and voltage.
+
+In MediaTek's code, which the stock module is built from, this node stops
+the kernel when the voltage is not a step of the PMIC or the frequency is
+one the PLL cannot be set to exactly. It accepts up to 1293 mV. When the
+frequency goes one way and the voltage the other, it can walk the voltage
+away from the target in steps of 200 mV until the PMIC refuses, and then
+stops the kernel. So do not use it with the stock module.
+
+The rebuilt module refuses what it cannot do: it takes multiples of 100 kHz
+from 375 to 1900 MHz, except 950.1 to 961.9 MHz, where the divider it would
+use takes the PLL out of its range, and voltages in steps of 6.25 mV (625)
+from 550 to 1100 mV; and the voltage goes the right way. After `0 0` the
+next request of the governor brings the GPU back to a row. The values of
+`oc_khz`, `oc_uv` and `volt_offset_steps` cannot be changed while the node
+holds the GPU.
+
+### Testing a change to the code
+
+    $ tools/gpufreq_oc_test/run.sh
+
+compiles `gpufreq_mt6789.c` for the PC (needs gcc) and runs it, from its
+probe function on, against a model of the PLL with its hopping, the two
+regulators and the power domains. The model knows the rules above and stops
+at the first one that is broken, at a `BUG_ON()`, at a lock taken twice and
+at a loop that does not end. The scenarios set the three parameters to
+whatever they accept while the GPU changes rows and powers on and off, go
+through every frequency `oc_khz` takes, use MediaTek's debug nodes in
+between, and let the model's firmware refuse a frequency. Four sets of fuse
+values stand for different chips.
+
+`trace.expected` holds a checksum of everything the driver wrote to the
+hardware, in order, in runs that leave the parameters in the range they had
+before the overclock. It was made with the driver as it was before
+(`run.sh -b FILE` prints it for any version of the file), and the test
+fails when the checksum changes: with nothing set, the driver treats the
+hardware as it did.
+
+The model is built from the driver's own comments and constants. It says
+nothing about what the real PLL, the firmware or the GPU do at 2000 MHz or
+1100 mV.
+
+## Limits under load
+
+Several things slow this phone down under full load, and they have little
+to do with each other. The kernel image contains two switches
+(`CONFIG_HELIOZ_LIMITS`, `kernel-5.10/drivers/cpufreq/helioz_limits.c`) that
+take most of them out of the way. They work with the stock modules: nothing
+has to be installed besides the kernel image. **After boot both are at
+stock, and none of this has run on a phone.**
+
+| What slows the CPU down | Who does it | Switch |
+|---|---|---|
+| Heat: the hottest sensor is kept at a target temperature, 95 °C as shipped | the MCUPM firmware | `ttj_mc` |
+| Heat: a lower target or a power budget, written while the phone runs | the heat service of the vendor, through `thermal_interface.ko`; whether it does so on this phone shows in `status` | `ttj_mc` |
+| Heat: the GPU is slowed down from 85 °C at one of its sensors | thermal zone `gpu2` of the kernel | `ttj_mc` |
+| Battery at 15 % or less | `mtk_pbm.ko` | `freq_limits` |
+| Battery voltage low, or too much current drawn from it | `mtk_cpu_power_throttling.ko` | `freq_limits` |
+| Power saving, a game or heat service that writes `scaling_max_freq` | programs | `freq_limits` |
+| Reset at 113.5 °C | the sensor hardware, set up by `soc_temp_lvts.ko` | none, it stays |
+| Power-off at 113.5 °C | critical trip point of the thermal zone `soc_max` | none, it stays |
+
+    # cd /sys/module/helioz_limits/parameters
+    # echo 105000 > ttj_mc       # the chip may reach 105 °C; 0 is stock
+    # echo N > freq_limits       # no frequency limits; Y is stock
+    # cat status
+
+### Heat: `ttj_mc`
+
+On this SoC the kernel does not slow the CPUs down when they get hot. The
+firmware does, and its target is a number in a memory it shares with the
+kernel. `ttj_mc` is the lowest target the firmware is left with, in
+thousandths of a degree, from 60000 to 110000. While it is set, the kernel
+looks every 50 ms while the chip is above 70 °C, and every second below:
+
+* A target below `ttj_mc` is replaced by `ttj_mc`. A higher one stays.
+* A power budget is replaced by what was there before the heat service
+  started, which is no budget. `echo N > hold_budget` leaves the budgets to
+  the heat service.
+* Trip points of the SoC sensors below `ttj_mc` are moved up to it; on this
+  phone that is the 85 °C of the GPU.
+
+`echo 0 > ttj_mc` gives every one of them back the value that somebody else
+wrote last.
+
+### Why 110 °C and not more
+
+At 113.5 °C the sensor hardware resets the SoC. It does that by itself,
+also when the kernel hangs, and the kernel powers the phone off at the same
+temperature if it sees it first. The firmware does not hold a target
+exactly: it slows the chip down when the target is reached, and the
+temperature goes past it for a moment. 110 °C leaves 3.5 °C for that.
+
+A target of 115 °C would lie above the reset: the phone would restart under
+load before it got there. It could only be had by moving the reset as well.
+MediaTek's driver puts it at 113.5 °C for this chip and at 116.5 to 118.5 °C
+for others, and it is the one protection that still works when the kernel
+hangs, so this code does not write it, and a critical trip point is never
+touched. `CONFIG_HELIOZ_LIMITS_TTJ_MAX_MC` can lower the 110 °C, not raise
+them.
+
+### Frequency limits: `freq_limits`
+
+Drivers and programs ask the kernel for a lower maximum frequency. With
+`freq_limits` at N the kernel takes its maximum from none of them. The
+requests stay where they are and count again with Y. A value in
+`scaling_max_freq` is one of these requests: it is ignored too.
+
+### What it costs
+
+* A chip at 110 °C wears out faster than one at 95 °C, and it is not known
+  how much. The phone and its battery get hotter with it: the heat service
+  lowers the target to keep the case cool, and `ttj_mc` overrules that.
+* The limits for a weak battery keep its voltage up. Without them a phone
+  with a low, cold or old battery can switch off under full load.
+* More heat is not more speed in every case. Whether a benchmark gains
+  anything has not been measured.
+
+### What `status` shows
+
+    heat: the firmware gets a target of 110000 mC or more (ttj_mc)
+      target of the firmware in mC, cpu/gpu/apu: 110000 110000 110000; before the heat service started: 95000 95000 95000
+        cpu: replaced 2 times, last 1 s ago, it was 75000
+      power budget, cpu/gpu/apu: unset unset unset; before the heat service started: unset unset unset
+        cpu: replaced 1 time, last 1 s ago, it was 3000
+      trip point 0 of gpu2: 110000 mC, was 85000 mC
+      hottest sensor now, in mC: little 91000 big 93000 gpu 90000; highest since ttj_mc was set: 93000
+      the firmware holds little at row 3, 1500000 kHz
+      the firmware does not hold big back
+    frequency limits: ignored (freq_limits is N)
+      cpu 0-5: nobody asks for less than 2000000 kHz
+      cpu 6-7: 900000 kHz at most is asked for, cpufreq goes up to 2200000 kHz
+    ttj_mc takes 60000 to 110000 mC. Not touched: the hardware reset at 113500 mC, the power-off of the kernel at 113500 mC
+
+The numbers are an example. `replaced` counts how often the heat service
+wrote a lower value. `the firmware holds ... at row` is the firmware's own
+word for a limit that is in force.
+
+**What only the phone can tell:** whether the firmware follows a target
+above 95 °C. If `the firmware holds` shows a row while the hottest sensor is
+well below `ttj_mc` and nothing is replaced, the firmware has a limit of its
+own that this code does not reach. The same goes for the budget: that an
+unset word means "no budget" to the firmware is read from MediaTek's driver,
+not seen.
+
+### What stays
+
+* Cores that `mtk_core_ctl.ko` takes out of use, and CPUs that a program
+  takes offline.
+* The limits on charging, display brightness and the modem when the phone
+  is hot (`charger_cooling.ko`, `backlight_cooling.ko`, `md_cooling_all.ko`).
+* What PBM does to the GPU with a battery at 15 % or less.
+* With the CPU overclock: the limit that code sets itself while it rewrites
+  a row or for a suspend still counts. A battery limit no longer puts the
+  stock row back while `freq_limits` is N.
+
+### From boot
+
+    CONFIG_HELIOZ_LIMITS_TTJ_BOOT_MC=105000
+    CONFIG_HELIOZ_LIMITS_FREQ_BOOT_OFF=y
+
+in `a17_defconfig`, or `helioz_limits.ttj_mc=105000` and
+`helioz_limits.freq_limits=N` on the kernel command line. Do this only with
+values that have proved themselves at run time: a phone that resets with
+them on the way up needs another kernel to start again.
+
+### Test
+
+    $ tools/helioz_limits_test/run.sh
+
+compiles the file for the PC and runs it against a simulated firmware
+memory, heat service, thermal zones and cpufreq: what is replaced and when,
+that everything goes back with 0, that a critical trip point is never
+written and that no value above 110 °C is taken. It says nothing about what
+the real firmware does with a higher target.
 
 ## Runtime tunables
 
-These exist only when the rebuilt modules are installed. The `cpufreq_limit`
+The switches of the kernel image are in "Memory", "CPU overclock" and
+"Limits under load". The ones below exist only when the rebuilt modules are
+installed. The `cpufreq_limit`
 and `/proc/eem` rows belong to `cpufreq_limit.ko` and `cpuhvfs.ko`, which the
 A07 firmware does not have; `swap --add cpuhvfs` adds the second one.
 
 | Path | Meaning |
 |---|---|
-| `/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps` | GPU voltage offset in 6.25 mV steps, -20..0, default 0 (stock); never below 550 mV |
-| `/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc` | SoC temperature in m°C below which the GPU thermal limiters are ignored; 0 = stock behaviour, 60000..95000, default 85000 |
+| `/sys/module/mtk_gpufreq_mt6789/parameters/volt_offset_steps` | GPU voltage offset of every row in 6.25 mV steps, -20..32, default 0 (stock); never below 550 mV or above 1100 mV |
+| `/sys/module/mtk_gpufreq_mt6789/parameters/oc_khz`, `oc_uv`, `oc_status` | Frequency and voltage of the fastest GPU row, default 0 (stock), and what they amount to. See "GPU overclock" |
+| `/sys/module/mtk_gpufreq_mt6789/parameters/thermal_ceiling_mc` | SoC temperature in m°C below which the GPU thermal limiters are ignored; 0 = stock behaviour, 60000..110000, default 85000 |
 | `/sys/module/cpufreq_limit/parameters/thermal_ceiling_mc` | Same gate for Samsung's `cpufreq_max_limit`; same range and default |
-| `/sys/module/thermal_interface/parameters/ttj_floor_mc` | Minimum target junction temperature in m°C; 0 = stock, 60000..95000, default 85000 |
-| `eem_offset` under `/proc/eem/` | Per-bank CPU EEM voltage offset, -30..30, default 0 (stock) |
+| `/sys/module/thermal_interface/parameters/ttj_floor_mc` | Minimum target junction temperature in m°C; 0 = stock, 60000..110000, default 85000. `ttj_mc` of "Limits under load" does the same from the kernel image, with the stock module |
+| `eem_offset` under `/proc/eem/` | Per-bank CPU EEM voltage offset in 6.25 mV steps, -30..70, default 0 (stock). Write `<bank> <steps>`; by MediaTek's header bank 0 is the little cluster and 1 the big one. A read shows what was written (`req_offset`) and what the firmware holds (`hw_offset`). See "Voltage" |
+| `eem_setclamp` under `/proc/eem/` | Per-bank clamp of the firmware's voltage adjustment; same steps, range and format, default 0 (stock). A read shows `req_clamp` and `hw_clamp` |
+| `eem_cur_volt` under `/proc/eem/` | Read only: asks the firmware to bring its report up to date and prints frequency and voltage code of every row. The `hw_` numbers of the two files above are read from the same report. Whether the firmware keeps them current by itself or only on this request is not known, so read this file first |

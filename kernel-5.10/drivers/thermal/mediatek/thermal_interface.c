@@ -51,7 +51,8 @@ void __iomem *thermal_apu_mbox_base;
 
 #define TTJ_FLOOR_DEFAULT_MC	(85000)
 #define TTJ_FLOOR_MIN_MC	(60000)
-#define TTJ_FLOOR_MAX_MC	(95000)
+/* 3.5 C below the reset by the sensor hardware (113.5 C, soc_temp_lvts.c) */
+#define TTJ_FLOOR_MAX_MC	(110000)
 
 static DEFINE_MUTEX(ttj_param_lock);
 static unsigned int g_ttj_floor_mc = TTJ_FLOOR_DEFAULT_MC;
@@ -293,7 +294,7 @@ static const struct kernel_param_ops ttj_floor_mc_ops = {
 };
 module_param_cb(ttj_floor_mc, &ttj_floor_mc_ops, &g_ttj_floor_mc, 0644);
 MODULE_PARM_DESC(ttj_floor_mc,
-	"Minimum target junction temp in mC (0=stock, 60000..95000, default 85000)");
+	"Minimum target junction temp in mC (0=stock, 60000..110000, default 85000)");
 
 int get_catm_min_ttj(void)
 {

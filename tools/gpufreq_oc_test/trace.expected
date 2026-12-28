@@ -1,0 +1,6 @@
+trace   chip 0: 75504 writes, delays and regulator calls, sum 6a974aea8c3ceba8
+trace   chip 1: 72559 writes, delays and regulator calls, sum dfe02dee1f429080
+trace   chip 2: 68409 writes, delays and regulator calls, sum 0ec1a086740a159f
+trace   chip 3: 73643 writes, delays and regulator calls, sum 6bde1da4fad5f2bb
+debug   rows: 20292 writes, delays and regulator calls, sum 9e4d7f4f81ad87c0
+debug   frequencies: 111232 writes, delays and regulator calls, sum eda55ffd725b0d84
