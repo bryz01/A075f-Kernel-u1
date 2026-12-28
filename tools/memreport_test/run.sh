@@ -1,15 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
 #
-# Runs tools/memreport.sh on this machine, against three copies of /proc and
+# Runs tools/memreport.sh on this machine, against four copies of /proc and
 # /sys that this script writes, and compares the summary with numbers worked
 # out by hand.
 #
 # The first copy: the counters of /proc/vmstat, /proc/pressure/memory and
 # /proc/swaps are the ones a Galaxy A07 with 4 GB showed after a day of use,
 # but for workingset_refault_file and drop_pagecache. Those two, the uptime,
-# /proc/meminfo, the zram numbers, the logs and all that is about the
-# kernel's own memory are made up.
+# /proc/meminfo, the zram numbers, the logs, the graphics buffers and their
+# names, all that is about sleep and all that is about the kernel's own
+# memory are made up.
 #
 # The second copy is what the same phone printed with this kernel, 73
 # minutes after a restart and with RAM Plus off: /proc/meminfo, the sums and
@@ -23,6 +24,13 @@
 # /proc/meminfo, the counters, the zram numbers, the properties about swap
 # and the lines of lmkd and of the event log as that report has them. Here
 # too the uptime is worked back from the rates.
+#
+# The fourth copy is the same phone five hours later, 46.5 hours after its
+# start: /proc/meminfo, the counters and the zram numbers as that report has
+# them, and a /proc/stat that gives the hours awake and the rates the phone
+# printed. That report was of version 4 and had nothing about sleep: the
+# files about sleep in this copy, and its logs, are made up.
+#
 # Exit status 0: every check passed.
 #
 #   tools/memreport_test/run.sh        run the checks
@@ -47,7 +55,8 @@ mkdir -p "${root}/proc/pressure" "${root}/proc/sys/vm" "${root}/proc/sys/kernel"
 	"${root}/sys/kernel/dmabuf/buffers/12" "${root}/proc/mtk_mali" \
 	"${root}/sys/kernel/dmabuf/buffers/13" "${root}/sys/kernel/dmabuf/buffers/14" \
 	"${root}/sys/kernel/debug/cma/cma-reserved" "${root}/proc/dma_heap" \
-	"${root}/data/system"
+	"${root}/data/system" "${root}/sys/kernel/dmabuf/buffers/15" \
+	"${root}/sys/power/suspend_stats" "${root}/sys/kernel/wakeup_reasons"
 
 echo "5.10.233-android12-9-HeliosKernel" > "${root}/proc/sys/kernel/osrelease"
 echo "77400.00 500000.00" > "${root}/proc/uptime"
@@ -70,15 +79,33 @@ Percpu:            20480 kB
 DmaHeapPool:       42240 kB
 END
 echo "1.50 1.20 1.00 3/3812 12345" > "${root}/proc/loadavg"
-# The phone was awake for 10.8 of its 21.5 hours: the second processor has
-# 3888000 hundredths of a second in its first eight states. The two numbers
-# behind them are part of the first two and do not count. The other two
-# processors were switched off for a while. 2160000 processes and threads
-# are 200000 for each hour awake.
+# The phone was awake for 10.8 of its 21.5 hours: that is what the clock of
+# the kernel shows, in the third line of a list of all timers. 2160000
+# processes and threads are 200000 for each hour awake.
+cat > "${root}/proc/timer_list" <<'END'
+Timer List Version: v0.9
+HRTIMER_MAX_CLOCK_BASES: 8
+now at 38880000000000 nsecs
+
+cpu: 0
+ clock 0:
+  .base:       0000000000000000
+  .index:      0
+  .resolution: 1 nsecs
+  .get_time:   ktime_get
+  .offset:     0 nsecs
+active timers:
+ #0: <0000000000000000>, tick_sched_timer, S:01
+ # expires at 38880004000000-38880004000000 nsecs [in 4000000 to 4000000 nsecs]
+END
+# The processors count a little less, 10.5 hours: the second one has 3780000
+# hundredths of a second in its first eight states. The two numbers behind
+# them are part of the first two and do not count. The other two processors
+# were switched off for a while. The report takes the clock.
 cat > "${root}/proc/stat" <<'END'
-cpu  3000000 40000 1500000 4718000 70000 20000 20000 0 111 222
+cpu  3000000 40000 1500000 4610000 70000 20000 20000 0 111 222
 cpu0 1000000 10000 500000 1500000 20000 5000 5000 0 0 0
-cpu1 1200000 20000 600000 2018000 30000 10000 10000 0 111 222
+cpu1 1200000 20000 600000 1910000 30000 10000 10000 0 111 222
 cpu2 800000 10000 400000 1200000 20000 5000 5000 0 0 0
 END
 # The line with the count of every interrupt has more than a thousand
@@ -186,8 +213,9 @@ echo 2048 > "${root}/sys/kernel/debug/cma/cma-reserved/used"
 echo 4096 > "${root}/sys/kernel/debug/cma/cma-reserved/maxchunk"
 echo 7 > "${root}/sys/kernel/mm/cma/reserved/alloc_pages_success"
 echo 0 > "${root}/sys/kernel/mm/cma/reserved/alloc_pages_fail"
-# Four graphics buffers of two kinds. The directory of each is named by its
-# number, which the programs that have it open show in their fdinfo.
+# Five graphics buffers of three kinds, the last one small. The directory of
+# each is named by its number, which the programs that have it open show in
+# their fdinfo.
 echo 8388608 > "${root}/sys/kernel/dmabuf/buffers/11/size"
 echo mtk_mm > "${root}/sys/kernel/dmabuf/buffers/11/exporter_name"
 echo 4194304 > "${root}/sys/kernel/dmabuf/buffers/12/size"
@@ -196,6 +224,8 @@ echo 4194304 > "${root}/sys/kernel/dmabuf/buffers/13/size"
 echo system > "${root}/sys/kernel/dmabuf/buffers/13/exporter_name"
 echo 8388608 > "${root}/sys/kernel/dmabuf/buffers/14/size"
 echo mtk_mm > "${root}/sys/kernel/dmabuf/buffers/14/exporter_name"
+echo 65536 > "${root}/sys/kernel/dmabuf/buffers/15/size"
+echo system > "${root}/sys/kernel/dmabuf/buffers/15/exporter_name"
 # What the module of MediaTek prints: for each program the kB it holds,
 # then the sums. The buffer that no program holds is the fourth MB here.
 cat > "${root}/proc/dma_heap/stats" <<'END'
@@ -252,6 +282,40 @@ Node 0, zone  Movable
         present  0
         managed  0
 END
+# Sleep: 41 times asleep, 1234 tries that failed, at two of the steps. The
+# reason of the last one has no newline at its end, as the kernel prints it.
+for f in failed_freeze failed_prepare failed_suspend_late failed_resume \
+	failed_resume_early failed_resume_noirq; do
+	echo 0 > "${root}/sys/power/suspend_stats/${f}"
+done
+echo 41 > "${root}/sys/power/suspend_stats/success"
+echo 1234 > "${root}/sys/power/suspend_stats/fail"
+echo 1200 > "${root}/sys/power/suspend_stats/failed_suspend"
+echo 34 > "${root}/sys/power/suspend_stats/failed_suspend_noirq"
+echo "11201000.usb0" > "${root}/sys/power/suspend_stats/last_failed_dev"
+echo "-16" > "${root}/sys/power/suspend_stats/last_failed_errno"
+echo "suspend" > "${root}/sys/power/suspend_stats/last_failed_step"
+printf 'Abort: Pending Wakeup Sources: gauge coulomb wakelock event4 ' \
+	> "${root}/sys/kernel/wakeup_reasons/last_resume_reason"
+echo "0.512345678 310.270000000" > "${root}/sys/kernel/wakeup_reasons/last_suspend_time"
+# $1: number, $2: name, $3: ms held since boot, $4: times, $5: ms held now
+wakeup_source() {
+	mkdir -p "${root}/sys/class/wakeup/wakeup$1"
+	echo "$2" > "${root}/sys/class/wakeup/wakeup$1/name"
+	echo "$3" > "${root}/sys/class/wakeup/wakeup$1/total_time_ms"
+	echo "$4" > "${root}/sys/class/wakeup/wakeup$1/active_count"
+	echo "$5" > "${root}/sys/class/wakeup/wakeup$1/active_time_ms"
+	echo "$3" > "${root}/sys/class/wakeup/wakeup$1/prevent_suspend_time_ms"
+}
+# Seven: two that are held now, two with one name, one with spaces and one
+# with colons in its name, and one that was never held.
+wakeup_source 0 alarmtimer 3600000 500 0
+wakeup_source 1 "gauge coulomb wakelock" 36000000 81234 512345
+wakeup_source 2 event4 720000 7 0
+wakeup_source 3 event4 1800000 9 3400
+wakeup_source 4 unused_lock 0 0 0
+wakeup_source 5 mmc1:0001:2 108000 3 0
+wakeup_source 12 NETLINK 5400000 4000 0
 
 # $1: pid, $2: name of the thread or program, $3: lines for status
 process() {
@@ -281,30 +345,44 @@ SwapPss:          380000 kB
 Locked:                0 kB
 END
 # $1: pid, $2: number of the open file, $3: number of the buffer, $4: its
-# size, $5: who made it. As the kernel prints an open graphics buffer.
+# size, $5: who made it, $6: the name of the buffer, where it has one. As
+# the kernel prints an open graphics buffer.
 fdinfo_buffer() {
 	mkdir -p "${root}/proc/$1/fdinfo"
-	printf 'pos:\t0\nflags:\t02000002\nmnt_id:\t9\nino:\t%s\nsize:\t%s\ncount:\t3\nexp_name:\t%s\nname:\tbuffer\n' \
+	printf 'pos:\t0\nflags:\t02000002\nmnt_id:\t9\nino:\t%s\nsize:\t%s\ncount:\t3\nexp_name:\t%s\n' \
 		"$3" "$4" "$5" > "${root}/proc/$1/fdinfo/$2"
+	[ $# -lt 6 ] || printf 'name:\t%s\n' "$6" >> "${root}/proc/$1/fdinfo/$2"
 }
-# The first program has the first buffer open twice and the second once,
-# and a file that is no buffer but has the number of the third.
-fdinfo_buffer 1000 5 11 8388608 mtk_mm
-fdinfo_buffer 1000 6 11 8388608 mtk_mm
-fdinfo_buffer 1000 7 12 4194304 system
-printf 'pos:\t0\nflags:\t0100002\nmnt_id:\t30\nino:\t13\n' > "${root}/proc/1000/fdinfo/8"
+# The first program has the first buffer open twice, the second once and
+# the small one, and a file that is no buffer but has the number of the
+# third, and a name. The first buffer has the name of a window, with a
+# number that differs from window to window, and the kernel has kept 32
+# characters of it. The second has a name with two numbers and spaces, the
+# small one an empty name.
+fdinfo_buffer 1000 5 11 8388608 mtk_mm "VRI[StatusBar]#2(BLAST Consumer)"
+fdinfo_buffer 1000 6 11 8388608 mtk_mm "VRI[StatusBar]#2(BLAST Consumer)"
+fdinfo_buffer 1000 7 12 4194304 system "Wallpaper 2 of 3"
+fdinfo_buffer 1000 9 15 65536 system ""
+printf 'pos:\t0\nflags:\t0100002\nmnt_id:\t30\nino:\t13\nname:\tno buffer\n' > "${root}/proc/1000/fdinfo/8"
 # A name with the letter n, and an argument after it: version 2 gave the
 # zero byte to tr as "\0\n", which the tr of toybox reads as the byte 5 and
 # the letter n, and the phone showed "com.a" for this program.
 process 2000 ndroid.systemui "$(printf 'VmRSS:\t  100000 kB\nVmSwap:\t   50000 kB\n')"
 printf 'com.android.systemui\0--nice-name\0' > "${root}/proc/2000/cmdline"
 echo 905 > "${root}/proc/2000/oom_score_adj"
-# The second program has the first and the fourth buffer. Nobody has the
-# third.
-fdinfo_buffer 2000 3 11 8388608 mtk_mm
-fdinfo_buffer 2000 4 14 8388608 mtk_mm
+# The second program has the first and the fourth buffer, which is for
+# another window of the same name: its number has one digit more, and the
+# name one character less at its end. Nobody has the third. And it has one
+# that was made after the list of buffers was read: that one is in no count.
+fdinfo_buffer 2000 3 11 8388608 mtk_mm "VRI[StatusBar]#2(BLAST Consumer)"
+fdinfo_buffer 2000 4 14 8388608 mtk_mm "VRI[StatusBar]#17(BLAST Consumer"
+fdinfo_buffer 2000 5 99 33554432 mtk_mm "late"
 # A thread of the kernel has no memory of its own and is not listed.
 process 3000 "kworker/0:1" ""
+# A program that ended while the report was made: its numbers were read,
+# and then nothing else of it is there.
+mkdir -p "${root}/proc/4000"
+printf 'Name:\tgone\nPid:\t4000\nVmRSS:\t   60000 kB\nVmSwap:\t   40000 kB\n' > "${root}/proc/4000/status"
 
 # The second copy: the phone 73 minutes after a restart, RAM Plus off.
 root2="${tmp}/phone2"
@@ -425,6 +503,10 @@ echo "       0        0        0        0        0        0        0        0   
 echo 4294967296 > "${root2}/sys/block/zram0/disksize"
 echo "lzo lzo-rle [lz4] zstd " > "${root2}/sys/block/zram0/comp_algorithm"
 echo "none" > "${root2}/sys/block/zram0/backing_dev"
+# Not from that report: the file about the last sleep of a phone that has
+# not slept yet. It is empty.
+mkdir -p "${root2}/sys/kernel/wakeup_reasons"
+: > "${root2}/sys/kernel/wakeup_reasons/last_resume_reason"
 
 # The third copy: the phone after 41.6 hours, when it stuttered.
 root3="${tmp}/phone3"
@@ -579,6 +661,189 @@ echo "       0        0        0        0        0        0        0        0   
 echo 3758096384 > "${root3}/sys/block/zram0/disksize"
 echo "lzo lzo-rle lz4 [zstd] " > "${root3}/sys/block/zram0/comp_algorithm"
 echo "none" > "${root3}/sys/block/zram0/backing_dev"
+# Not from that report: a list of timers whose first lines do not have the
+# clock, as another kernel could print it.
+printf 'Timer List Version: v1.0\ncpu: 0\n clock 0:\n  .base: 0\nnow at 5 nsecs\n' > "${root3}/proc/timer_list"
+
+# The fourth copy: the phone after 46.5 hours.
+root4="${tmp}/phone4"
+mkdir -p "${root4}/proc/pressure" "${root4}/proc/sys/kernel" "${root4}/sys/block/zram0" \
+	"${root4}/sys/power/suspend_stats" "${root4}/sys/kernel/wakeup_reasons"
+echo "5.10.233-android12-9-HeliosKernel" > "${root4}/proc/sys/kernel/osrelease"
+echo "167400.00 900000.00" > "${root4}/proc/uptime"
+# The first processor has 16695300 hundredths of a second in its first eight
+# states, 46.4 hours: with them 999083 processes and threads are 21543 for
+# each hour awake and 838422 waits are 18079, as the phone printed. The
+# second processor was switched off again and again. There is no clock of
+# the kernel in this copy.
+cat > "${root4}/proc/stat" <<'END'
+cpu  3000000 150000 2200000 17895300 210000 40000 30000 0 0 0
+cpu0 2000000 100000 1500000 12895300 150000 30000 20000 0 0 0
+cpu1 1000000 50000 700000 5000000 60000 10000 10000 0 0 0
+intr 123456789 1 2 3
+ctxt 987654321
+btime 1798300000
+processes 999083
+procs_running 2
+procs_blocked 0
+END
+cat > "${root4}/proc/meminfo" <<'END'
+MemTotal:        3674388 kB
+MemFree:           24588 kB
+MemAvailable:     550656 kB
+Buffers:            1744 kB
+Cached:           687704 kB
+SwapCached:        21936 kB
+Active:           699752 kB
+Inactive:        1055036 kB
+Active(anon):     374312 kB
+Inactive(anon):   727064 kB
+Active(file):     325440 kB
+Inactive(file):   327972 kB
+Unevictable:        4700 kB
+Mlocked:            4700 kB
+SwapTotal:       3670012 kB
+SwapFree:        2051452 kB
+Dirty:                72 kB
+Writeback:             0 kB
+AnonPages:       1067588 kB
+Mapped:           457876 kB
+Shmem:             35764 kB
+KReclaimable:     109368 kB
+Slab:             402020 kB
+SReclaimable:     109184 kB
+SUnreclaim:       292836 kB
+KernelStack:       57360 kB
+ShadowCallStack:   14404 kB
+PageTables:        99792 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:     5507204 kB
+Committed_AS:   134164816 kB
+VmallocTotal:   263061440 kB
+VmallocUsed:      231788 kB
+VmallocChunk:          0 kB
+Percpu:             6080 kB
+AnonHugePages:         0 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+CmaTotal:         753664 kB
+CmaFree:            4836 kB
+System:           629760 kB
+DmaHeapPool:           0 kB
+zram0:            315380 kB
+END
+cat > "${root4}/proc/vmstat" <<'END'
+nr_free_pages 28386
+nr_page_table_pages 25830
+nr_zspages 80540
+nr_free_cma 1686
+nr_inactive_anon 173264
+nr_active_anon 86202
+nr_inactive_file 73896
+nr_active_file 79850
+nr_unevictable 1175
+nr_slab_reclaimable 28937
+nr_slab_unreclaimable 73246
+nr_isolated_anon 0
+nr_isolated_file 0
+workingset_nodes 14995
+workingset_refault_anon 76841880
+workingset_refault_file 128903482
+workingset_activate_anon 36278985
+workingset_activate_file 42697001
+workingset_restore_anon 12556760
+workingset_restore_file 21351415
+workingset_nodereclaim 626
+nr_mapped 110241
+nr_file_pages 168057
+nr_dirty 11
+nr_writeback 0
+nr_writeback_temp 0
+nr_shmem 8924
+nr_shmem_hugepages 0
+nr_shmem_pmdmapped 0
+nr_kernel_stack 58144
+nr_dirty_threshold 25600
+nr_dirty_background_threshold 6400
+pgpgin 676385802
+pgpgout 50476480
+pswpin 76842404
+pswpout 107957241
+allocstall_dma32 0
+allocstall_normal 279950
+allocstall_movable 558472
+pgskip_dma32 0
+pgskip_normal 0
+pgskip_movable 0
+pgactivate 147901228
+pgdeactivate 180994106
+pglazyfree 1585878
+pgfault 222990591
+pgmajfault 85572637
+pglazyfreed 1205288
+pgrefill 228085961
+pgsteal_kswapd 237602749
+pgsteal_direct 42550398
+pgscan_kswapd 574974667
+pgscan_direct 59860337
+pgscan_direct_throttle 0
+pgscan_anon 410035629
+pgscan_file 224799375
+pgsteal_anon 109525231
+pgsteal_file 170627916
+slabs_scanned 135718650
+kswapd_inodesteal 14835575
+kswapd_low_wmark_hit_quickly 57314
+kswapd_high_wmark_hit_quickly 9895
+pageoutrun 100416
+drop_pagecache 32
+drop_slab 2
+oom_kill 6
+pgmigrate_success 4240423
+pgmigrate_fail 28677
+compact_migrate_scanned 38915525
+compact_free_scanned 227856149
+compact_isolated 8572615
+compact_stall 43817
+compact_fail 38545
+compact_success 5272
+compact_daemon_wake 10976
+compact_daemon_migrate_scanned 24655017
+compact_daemon_free_scanned 220954378
+cma_alloc_success 69
+cma_alloc_fail 0
+swap_ra 0
+swap_ra_hit 9741
+END
+cat > "${root4}/proc/pressure/memory" <<'END'
+some avg10=0.00 avg60=0.06 avg300=0.72 total=2467542082
+full avg10=0.00 avg60=0.04 avg300=0.46 total=1468087662
+END
+printf 'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/block/zram0                        partition\t3670012\t\t1646872\t\t0\n' \
+	> "${root4}/proc/swaps"
+echo "1685516288 313997053 329891840        0 748527616    34586  4871641     4270" \
+	> "${root4}/sys/block/zram0/mm_stat"
+echo "       0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0" \
+	> "${root4}/sys/block/zram0/bd_stat"
+echo 3758096384 > "${root4}/sys/block/zram0/disksize"
+echo "lzo lzo-rle lz4 [zstd] " > "${root4}/sys/block/zram0/comp_algorithm"
+echo "none" > "${root4}/sys/block/zram0/backing_dev"
+# Made up: a phone that sleeps. Seven times asleep and no try that failed,
+# two interrupts that ended the last sleep, no list of wakeup sources.
+for f in fail failed_freeze failed_prepare failed_suspend failed_suspend_late \
+	failed_suspend_noirq failed_resume failed_resume_early failed_resume_noirq \
+	last_failed_errno; do
+	echo 0 > "${root4}/sys/power/suspend_stats/${f}"
+done
+echo 7 > "${root4}/sys/power/suspend_stats/success"
+echo "" > "${root4}/sys/power/suspend_stats/last_failed_dev"
+echo "" > "${root4}/sys/power/suspend_stats/last_failed_step"
+printf '193 mt6358-irq\n307 alarm-rtc\n' > "${root4}/sys/kernel/wakeup_reasons/last_resume_reason"
+echo "0.431000000 1820.000000000" > "${root4}/sys/kernel/wakeup_reasons/last_suspend_time"
 
 # What the phone has and this machine has not.
 bin="${tmp}/bin"
@@ -607,14 +872,16 @@ END
 # isolated processes, the fifth is of the system, the sixth has a user id
 # that two packages share and a reason without a name, the seventh belongs
 # to a second user of the phone and to a package that is not in the list.
-# And six processes that Android started, four of them of one package; the
-# first of these entries is the oldest of the event log.
+# And six processes that Android started, four of them of one package, three
+# of these for one service; the first of these entries is the oldest of the
+# event log. The first kill and the first start are of the evening before
+# the others.
 # The log of lmkd: three kills, two of them for one reason, a line about a
 # reaped process and one that is neither.
 cat > "${bin}/logcat" <<'END'
 #!/bin/sh
 kills() {
-	echo "12-10 09:50:00.100   517   517 I killinfo: [3001,10123,905,850,102400,3,3743952,80000,8388604,4194302,1,2]"
+	echo "12-09 23:50:00.100   517   517 I killinfo: [3001,10123,905,850,102400,3,3743952,80000,8388604,4194302,1,2]"
 	echo "12-10 09:50:05.200   517   517 I killinfo: [3002,10124,915,850,51200,3,3743952,80000,8388604,4110416,1,2]"
 	echo "12-10 09:51:00.300   517   517 I killinfo: [3003,10123,905,850,204800,3,3743952,80000,8388604,4026530,1,2]"
 	echo "12-10 09:52:00.400   517   517 I killinfo: [3004,90001,701,251,307200,2,3743952,70000,8388604,3942644,1,2]"
@@ -626,8 +893,8 @@ kills() {
 	echo "12-10 09:58:01.000   517   517 I killinfo: [3010,10124,915,850,25600,3,250000,838860]"
 }
 starts() {
-	echo "12-10 07:30:15.250  1000  1100 I am_proc_start: [0,3000,10123,com.example.app,activity,{com.example.app/.Main}]"
-	echo "12-10 08:00:00.000  1000  1100 I am_proc_start: [0,3100,10124,com.example.two,service,{com.example.two/.Sync}]"
+	echo "12-09 23:30:15.250  1000  1100 I am_proc_start: [0,3000,10123,com.example.app,activity,{com.example.app/.Main}]"
+	echo "12-10 08:00:00.000  1000  1100 I am_proc_start: [0,3100,10124,com.example.two,content provider,{com.example.two/.Provider}]"
 	echo "12-10 09:49:00.000  1000  1100 I am_proc_start: [0,3001,10123,com.example.app,service,{com.example.app/.Push}]"
 	echo "12-10 09:50:30.000  1000  1100 I am_proc_start: [0,3003,10123,com.example.app,service,{com.example.app/.Push}]"
 	echo "12-10 09:55:30.000  1000  1100 I am_proc_start: [10,3007,1010126,com.example.work:remote,broadcast,{com.example.work/.Receiver}]"
@@ -659,8 +926,58 @@ echo "[  101.0] unrelated line"
 echo "[  102.0] alloc stall: timeJS(ms):400|380 rec:0|0 ret:5 o:0 gfp:0xcc0(GFP_KERNEL) AaiFai:1kB|2kB|3kB|4kB free:80000kB cma:70000kB"
 echo "[  103.0] low file detected : 290000kB < 307200KB"
 echo "[  104.0] cleaner.sh (4321): drop_caches: 1"
+echo "[  200.0] PM: suspend entry (deep)"
+echo "[  200.5] PM: Pending Wakeup Sources: gauge coulomb wakelock "
+echo "[  200.6] PM: Some devices failed to suspend, or early wake event detected"
+echo "[  200.7] PM: suspend exit"
+echo "[  300.0] PM: suspend entry (deep)"
+echo "[  300.1] Freezing of tasks aborted after 0.002 seconds"
+echo "[  300.2] PM: Last active Wakeup Source: alarmtimer"
+echo "[  300.3] PM: Device 11201000.usb0 failed to suspend: error -16"
+echo "[  300.4] PM: suspend exit"
 END
-chmod +x "${bin}/getprop" "${bin}/logcat" "${bin}/dmesg"
+# What Android prints about power, with the two lists the report takes: each
+# starts with its size and ends with an empty line.
+cat > "${bin}/dumpsys" <<'END'
+#!/bin/sh
+# The table of the service that sends the kernel to sleep: Android's own
+# blockers, one of another program, and a wakeup source of the kernel that
+# the report has already.
+if [ "${1:-}" = "suspend_control_internal" ]; then
+	echo "----- Suspend Stats -----"
+	echo "success: 41"
+	echo
+	echo " | NAME                          | PID  | TYPE   | STATUS   | ACTIVE COUNT | TOTAL TIME  | MAX TIME   |"
+	echo " | PowerManagerService.WakeLocks | 1000 | Native | Active   |        81234 |  36000000ms |   512345ms |"
+	echo " | alarmtimer                    | ---- | Kernel | Inactive |          500 |   3600000ms |     1000ms |"
+	echo " | PowerManagerService.Display   | 1000 | Native | Inactive |          150 |  14400000ms |  3600000ms |"
+	echo " | radio-interface               |  900 | Native | Inactive |         9000 |    180000ms |      400ms |"
+	exit 0
+fi
+[ "${1:-}" = "power" ] || exit 0
+echo "POWER MANAGER (dumpsys power)"
+echo
+echo "Power Manager State:"
+echo "  mDirty=0x0"
+echo "  mWakefulness=Awake"
+echo "  mIsPowered=true"
+echo "  mPlugType=2"
+echo "  mBatteryLevel=77"
+echo "  mStayOn=true"
+echo "  mStayOnWhilePluggedInSetting=7"
+echo
+echo "Wake Locks: size=2"
+echo "  PARTIAL_WAKE_LOCK              'AudioMix' ACQ=-5h12m3s456ms (uid=1041 pid=700 ws=WorkSource{10123 com.example.app})"
+echo "  PARTIAL_WAKE_LOCK              '*job*/com.example.two/.Sync' ACQ=-1s272ms (uid=1000 pid=1000 ws=WorkSource{10124})"
+echo
+echo "Suspend Blockers: size=3"
+echo "  PowerManagerService.WakeLocks: ref count=1"
+echo "  PowerManagerService.Display: ref count=1"
+echo "  PowerManagerService.Broadcasts: ref count=0"
+echo
+echo "Display Power: state=ON"
+END
+chmod +x "${bin}/getprop" "${bin}/logcat" "${bin}/dmesg" "${bin}/dumpsys"
 
 # The same, with logs that hold nothing about memory.
 quiet="${tmp}/quiet"
@@ -674,7 +991,16 @@ cat > "${quiet}/dmesg" <<'END'
 #!/bin/sh
 echo "[    1.0] unrelated line"
 END
-chmod +x "${quiet}/logcat" "${quiet}/dmesg"
+# An output about power without the two lists.
+cat > "${quiet}/dumpsys" <<'END'
+#!/bin/sh
+[ "${1:-}" = "power" ] || exit 0
+echo "POWER MANAGER (dumpsys power)"
+echo
+echo "Power Manager State:"
+echo "  mWakefulness=Asleep"
+END
+chmod +x "${quiet}/logcat" "${quiet}/dmesg" "${quiet}/dumpsys"
 
 # For the third copy: the properties about swap, the last lines of lmkd and
 # the last kills of the event log as the phone had them.
@@ -731,6 +1057,52 @@ END
 cp "${quiet}/dmesg" "${slow}/"
 chmod +x "${slow}/getprop" "${slow}/logcat"
 
+# For the fourth copy, made up in the layout of that phone: two kills a month
+# and ten seconds apart, the second for the reason 100 that the phone showed;
+# one process that was started; and an Android that holds no wake lock.
+late="${tmp}/late"
+mkdir -p "${late}"
+cp "${slow}/getprop" "${quiet}/dmesg" "${late}/"
+cat > "${late}/logcat" <<'END'
+#!/bin/sh
+kills() {
+	echo "11-30 23:59:50.120   518   518 I killinfo: [18885,10157,965,850,67584,3,3674388,80108,728640,778416,19864,1548,26960,4700,0,0,0,0,3670012,1945106,242772,748708,356176,395252,158260,106996,284700,56400,97816,0,0,0,3072,236,32,18,0,38248,0,0,0,7.520000,4.860000,2.330000,1.300000,7.940000,97,1,0,1,0,0]"
+	echo "12-31 00:00:00.480   518   518 I killinfo: [18760,10203,955,850,100352,100,3674388,43360,798208,792904,19676,1416,27564,4700,0,0,0,0,3670012,1908406,235176,797400,364108,401004,107760,107580,284920,57120,101528,0,0,0,6616,0,1696,0,0,40628,0,0,1,9.060000,5.310000,2.930000,1.310000,11.540000,43,1,0,1,0,0]"
+}
+starts() {
+	echo "11-30 23:59:40.000  2012  2100 I am_proc_start: [0,18760,10203,com.example.late,service,{com.example.late/.Sync}]"
+}
+case " $* " in
+*" events "*)
+	echo "--------- beginning of events"
+	case " $* " in
+	*" -s killinfo "*) kills ;;
+	*" -s am_proc_start "*) starts ;;
+	*) starts; kills ;;
+	esac
+	;;
+*)
+	echo "--------- beginning of main"
+	echo "11-30 23:59:50.140   518   525 I lowmemorykiller: Process 18885 was reaped in 16ms"
+	echo "12-31 00:00:00.500   518   526 I lowmemorykiller: Process 18760 was reaped in 24ms"
+	;;
+esac
+END
+cat > "${late}/dumpsys" <<'END'
+#!/bin/sh
+[ "${1:-}" = "power" ] || exit 0
+echo "POWER MANAGER (dumpsys power)"
+echo
+echo "Wake Locks: size=0"
+echo
+echo "Suspend Blockers: size=2"
+echo "  PowerManagerService.WakeLocks: ref count=0"
+echo "  PowerManagerService.Display: ref count=1"
+echo
+echo "Display Power: state=ON"
+END
+chmod +x "${late}/logcat" "${late}/dumpsys"
+
 rc=0
 # $1: what is checked, $2: the report, $3: the line it must hold
 expect() {
@@ -771,7 +1143,7 @@ report() {
 	fi
 	[ -z "${verbose}" ] || cat "${out}"
 	echo "with $3:"
-	if [ "$(head -n 1 "${out}")" = "memreport 4" ] &&
+	if [ "$(head -n 1 "${out}")" = "memreport 5" ] &&
 			[ "$(tail -n 1 "${out}")" = "== end of the report ==" ]; then
 		echo "PASS  first and last line"
 	else
@@ -790,7 +1162,7 @@ check_restart() {
 	expect "kernel memory" "${out}" "kernel memory        slab 365 MB (268 MB of it cannot be freed), stacks 59 MB, page tables 110 MB, vmalloc 226 MB, per CPU 6 MB"
 	expect "what Linux does not get, in parts" "${out}" "not for Linux        508 MB of 4096 MB: the kernel 108 MB (its code and data 28 MB, what it sets up at boot 80 MB), firmware and hardware 400 MB"
 	expect "swap" "${out}" "swap                 1403 MB used of 4096 MB (34 %)"
-	expect "zram, nothing on flash" "${out}" "zram                 1402 MB of data in 474 MB of RAM (3.0 : 1, lz4), 0 MB more on flash"
+	expect "zram, nothing on flash" "${out}" "zram                 1402 MB of data in 474 MB of RAM (3.0 : 1, lz4), 0 MB more on flash; 670 MB of RAM when it held the most"
 	expect "swapped out and in" "${out}" "swapped out, in      10.8 GB, 5.7 GB since boot; 8.9, 4.7 GB per hour"
 	expect "files read again" "${out}" "files read again     9.4 GB since boot; 7.7 GB per hour"
 	expect "page cache emptied" "${out}" "page cache emptied   3 times, because a program asked for it (drop_caches)"
@@ -810,11 +1182,22 @@ check_restart() {
 	expect "no graphics buffers" "${out}" "-- /sys/kernel/dmabuf/buffers: not there"
 	expect "no alloc stall" "${out}" "lines with \"alloc stall\": 0"
 	expect "no debugfs" "${out}" "-- /sys/kernel/debug/cma: not there (debugfs is not mounted)"
+	expect "no clock of the kernel" "${out}" "-- /proc/timer_list: not there"
+	expect "no counts of sleep" "${out}" "-- /sys/power/suspend_stats: not there"
+	expect "the last sleep of a phone that has not slept" "${out}" "what ended the last sleep, or stopped the last try:"
+	expect "no reason for the end of a sleep" "${out}" "nothing is named"
+	expect_order "the reason below its title" "${out}" "what ended the last sleep, or stopped the last try:" \
+		"nothing is named"
+	expect "no wakeup sources" "${out}" "-- /sys/class/wakeup: not there"
+	expect "no wake locks in what Android prints" "${out}" "the output of \"dumpsys power\" has no list of wake locks"
+	expect "no table of blockers in what Android prints" "${out}" "the output of \"dumpsys suspend_control_internal\" has no table of blockers"
+	expect "no try to sleep in the kernel log" "${out}" "lines of the kernel log with \"PM: suspend entry\": 0"
 	if grep -q -e "^graphics" -e "^processes, threads" -e "^kernel modules" \
 		-e "^by reason" -e "^by the reason" -e "last lines of lmkd" -e "beginning of" \
 		-e "^started since boot" -e "^read from flash" -e "awake" -e "^ended most often" \
 		-e "was reaped" -e "dramc-rk1" -e "event log goes back" \
-		-e "^started most often" "${out}"; then
+		-e "^started most often" -e "^asleep" -e "the last sleep:" -e "mWakefulness" \
+		-e "what Android holds" -e "^times the phone" -e "its own blockers" "${out}"; then
 		echo "FAIL  a line of the summary for which there are no numbers"
 		rc=1
 	else
@@ -831,7 +1214,7 @@ check_slow() {
 	expect "page cache" "${out}" "page cache           940 MB"
 	expect "kernel memory" "${out}" "kernel memory        slab 382 MB (278 MB of it cannot be freed), stacks 56 MB, page tables 97 MB, vmalloc 226 MB, per CPU 6 MB"
 	expect "swap" "${out}" "swap                 1743 MB used of 3584 MB (49 %)"
-	expect "zram with zstd" "${out}" "zram                 1742 MB of data in 356 MB of RAM (4.9 : 1, zstd), 0 MB more on flash"
+	expect "zram with zstd" "${out}" "zram                 1742 MB of data in 356 MB of RAM (4.9 : 1, zstd), 0 MB more on flash; 631 MB of RAM when it held the most"
 	expect "swapped out and in" "${out}" "swapped out, in      310.4 GB, 211.1 GB since boot; 7.5, 5.1 GB per hour"
 	expect "files read again" "${out}" "files read again     382.7 GB since boot; 9.2 GB per hour"
 	expect "read from flash" "${out}" "read from flash      514.7 GB since boot; 12.4 GB per hour"
@@ -842,7 +1225,7 @@ check_slow() {
 	expect "kills by the kernel" "${out}" "kills by the kernel  5"
 	expect "pressure" "${out}" "memory pressure      some 2.54 %, full 1.44 % (10 s); 5.53 %, 3.34 % (5 min)"
 	expect "stalled time" "${out}" "stalled since boot   some 1705 s, full 1054 s; 1.1 %, 0.7 % of the uptime"
-	expect "kills in the event log" "${out}" "kills in the event log: 4, from 12-28 18:31:16 to 12-28 18:31:21"
+	expect "kills in the event log, five seconds" "${out}" "kills in the event log: 4 in 0.1 minutes, from 12-28 18:31:16 to 12-28 18:31:21"
 	expect "how far back the event log goes" "${out}" "the event log goes back to 12-28 18:31:16"
 	expect "no process starts in the event log" "${out}" "processes that Android started, in the event log: 0"
 	expect "the reason of the kills" "${out}" "4 reason 3: little free memory and little free swap"
@@ -860,8 +1243,10 @@ check_slow() {
 	expect "the limit of Android for free swap" "${out}" "[ro.lmk.swap_free_low_percentage]: [20]"
 	expect "the limit that fits the kills" "${out}" "[sys.lmk.slmk_16up_swap_free_low_percentage]: [53]"
 	expect "how much of what can be swapped may be in swap" "${out}" "[ro.lmk.swap_util_max]: [90]"
+	expect "a list of timers without the clock" "${out}" "-- /proc/timer_list: the clock of the kernel is not in its first lines"
+	expect "no reason for the end of a sleep" "${out}" "-- /sys/kernel/wakeup_reasons: not there"
 	if grep -q -e "awake" -e "^started since boot" -e "^by the reason" \
-		-e "18:30:40.641" -e "beginning of" "${out}"; then
+		-e "18:30:40.641" -e "beginning of" -e "dumpsys" -e "^asleep" "${out}"; then
 		echo "FAIL  the report holds what it should leave out"
 		rc=1
 	else
@@ -881,21 +1266,78 @@ check_slow() {
 	fi
 }
 
+# The fourth copy. $1 to $3 as for report.
+check_late() {
+	report "$1" "$2" "$3, after 46.5 hours" "${root4}"
+	expect "uptime and the time awake, by the processors" "${out}" "uptime               46.5 h, awake 46.4 h of them"
+	expect "RAM" "${out}" "RAM                  3588 MB, free 24 MB, available 538 MB"
+	expect "CMA areas" "${out}" "CMA areas            736 MB, free 5 MB"
+	expect "page cache" "${out}" "page cache           638 MB"
+	expect "kernel memory" "${out}" "kernel memory        slab 393 MB (286 MB of it cannot be freed), stacks 56 MB, page tables 97 MB, vmalloc 226 MB, per CPU 6 MB"
+	expect "processes and threads that were started" "${out}" "started since boot   999083 processes and threads; 21543 per hour awake"
+	expect "swap" "${out}" "swap                 1608 MB used of 3584 MB (45 %)"
+	expect "zram and the most it took" "${out}" "zram                 1607 MB of data in 315 MB of RAM (5.1 : 1, zstd), 0 MB more on flash; 714 MB of RAM when it held the most"
+	expect "swapped out and in" "${out}" "swapped out, in      411.8 GB, 293.1 GB since boot; 8.9, 6.3 GB per hour awake"
+	expect "files read again" "${out}" "files read again     491.7 GB since boot; 10.6 GB per hour awake"
+	expect "read from flash" "${out}" "read from flash      645.1 GB since boot; 13.9 GB per hour awake"
+	expect "page cache emptied" "${out}" "page cache emptied   32 times, because a program asked for it (drop_caches)"
+	expect "share of the programs" "${out}" "reclaim by programs  9.4 % of the scanned pages"
+	expect "waits" "${out}" "waits for memory     838422; 18079 per hour awake"
+	expect "what was scanned" "${out}" "scanned pages        65 % anonymous, 35 % page cache"
+	expect "kills by the kernel" "${out}" "kills by the kernel  6"
+	expect "pressure" "${out}" "memory pressure      some 0.00 %, full 0.00 % (10 s); 0.72 %, 0.46 % (5 min)"
+	expect "stalled time" "${out}" "stalled since boot   some 2468 s, full 1468 s; 1.5 %, 0.9 % of the time awake"
+	expect "kills a month apart, without the minutes" "${out}" "kills in the event log: 2, from 11-30 23:59:50 to 12-31 00:00:00"
+	expect "the reason of the first kill" "${out}" "1 reason 3: little free memory and little free swap"
+	expect "the reason 100 of the phone" "${out}" "1 reason 100: not known to this script"
+	expect "the first kill" "${out}" "11-30 23:59:50 18885 10157 965 850 66 3 53 %"
+	expect "the second kill" "${out}" "12-31 00:00:00 18760 10203 955 850 98 100 52 %"
+	expect "how far back the event log goes" "${out}" "the event log goes back to 11-30 23:59:40"
+	expect "one process that was started, without the minutes" "${out}" "processes that Android started, in the event log: 1"
+	expect "the process that was started" "${out}" "1 com.example.late"
+	expect "what it was started for" "${out}" "    1 for service {com.example.late/.Sync}"
+	expect "reaped processes" "${out}" "lines of lmkd that say a process was reaped: 2"
+	expect "free swap" "${out}" "free swap now: 56 % of its size"
+	expect "no clock of the kernel" "${out}" "-- /proc/timer_list: not there"
+	expect "times asleep, no try that failed" "${out}" "times the phone went to sleep: 7, tries that failed: 0"
+	expect "title of what ended the last sleep" "${out}" "what ended the last sleep, or stopped the last try:"
+	expect "the first interrupt that ended the last sleep" "${out}" "193 mt6358-irq"
+	expect "the second interrupt" "${out}" "307 alarm-rtc"
+	expect_order "the interrupts in their order" "${out}" "193 mt6358-irq" "307 alarm-rtc"
+	expect "the last sleep" "${out}" "the last sleep: 0.4 s on the way down and up, 1820.0 s asleep"
+	expect "no wakeup sources" "${out}" "-- /sys/class/wakeup: not there"
+	expect "title of what Android holds" "${out}" "what Android holds at this moment (dumpsys power):"
+	expect "no wake lock" "${out}" "Wake Locks: size=0"
+	expect "count of blockers" "${out}" "Suspend Blockers: size=2"
+	expect "a blocker" "${out}" "  PowerManagerService.Display: ref count=1"
+	expect_order "the blockers right below the empty list" "${out}" "Wake Locks: size=0" "Suspend Blockers: size=2"
+	expect "no table of blockers in what Android prints" "${out}" "the output of \"dumpsys suspend_control_internal\" has no table of blockers"
+	expect "no try to sleep in the kernel log" "${out}" "lines of the kernel log with \"PM: suspend entry\": 0"
+	if grep -q -e "minutes" -e "^failed_" -e "the last try that failed" -e "Display Power" \
+		-e "^asleep" -e "^graphics" -e "beginning of" -e "nothing is named" \
+		-e "has no list" -e "its own blockers" -e "mStayOn" "${out}"; then
+		echo "FAIL  the report holds what it should leave out"
+		rc=1
+	else
+		echo "PASS  nothing that should be left out"
+	fi
+}
+
 # The first copy. $1 to $3 as for report.
 check() {
 	report "$1" "$2" "$3" "${root}"
 	expect "kernel" "${out}" "kernel: 5.10.233-android12-9-HeliosKernel"
 	expect "device" "${out}" "device: SM-A075F TEST.A075FXXU1AYG5 Android 15"
 	expect "firmware" "${out}" "firmware: bootloader A075FXXU1AYG5, vendor A075FXXU2AYK1"
-	expect "uptime and the time awake" "${out}" "uptime               21.5 h, awake 10.8 h of them"
+	expect "uptime and the time awake, by the clock of the kernel" "${out}" "uptime               21.5 h, awake 10.8 h of them"
 	expect "RAM" "${out}" "RAM                  3656 MB, free 86 MB, available 812 MB"
 	expect "CMA areas" "${out}" "CMA areas            384 MB, free 12 MB"
 	expect "page cache" "${out}" "page cache           456 MB"
 	expect "kernel memory" "${out}" "kernel memory        slab 400 MB (200 MB of it cannot be freed), stacks 60 MB, page tables 100 MB, vmalloc 150 MB, per CPU 20 MB"
 	expect "modules in the summary" "${out}" "kernel modules       3, 3 MB"
-	expect "processes and threads" "${out}" "processes, threads   4, 3812 (those of the kernel included)"
+	expect "processes and threads" "${out}" "processes, threads   5, 3812 (those of the kernel included)"
 	expect "processes and threads that were started" "${out}" "started since boot   2160000 processes and threads; 200000 per hour awake"
-	expect "graphics" "${out}" "graphics             24 MB in 4 buffers (dma-buf), 41 MB kept ready for more, the GPU driver 188 MB"
+	expect "graphics" "${out}" "graphics             24 MB in 5 buffers (dma-buf), 41 MB kept ready for more, the GPU driver 188 MB"
 	expect "what Linux does not get" "${out}" "not for Linux        441 MB of 4096 MB: the kernel 41 MB, firmware and hardware 400 MB"
 	expect "the largest area that is reserved" "${out}" "327680 reusable ssmr-reserved-cma_memory"
 	expect "the second area that is reserved" "${out}" "196608 unusable ccci"
@@ -916,7 +1358,7 @@ check() {
 	expect "boot argument for the kernel mapping" "${out}" "rodata=full"
 	expect "length of the boot arguments" "${out}" "the whole line: 182 of at most 4095 characters"
 	expect "swap" "${out}" "swap                 3253 MB used of 8192 MB (40 %)"
-	expect "zram" "${out}" "zram                 2304 MB of data in 960 MB of RAM (2.4 : 1, lz4), 768 MB more on flash"
+	expect "zram" "${out}" "zram                 2304 MB of data in 960 MB of RAM (2.4 : 1, lz4), 768 MB more on flash; 1049 MB of RAM when it held the most"
 	expect "swapped out and in" "${out}" "swapped out, in      274.1 GB, 249.9 GB since boot; 25.4, 23.1 GB per hour awake"
 	expect "files read again" "${out}" "files read again     131.9 GB since boot; 12.2 GB per hour awake"
 	expect "read from flash" "${out}" "read from flash      216.0 GB since boot; 20.0 GB per hour awake"
@@ -931,15 +1373,43 @@ check() {
 	expect "zone Normal" "${out}" "Normal   free 7016 min 513 low 5700 high 5950 managed 235988 free_cma 72"
 	expect "CMA area and what its owner holds" "${out}" "reserved: pages 98304 used 2048 maxchunk 4096"
 	expect "CMA counters" "${out}" "reserved: alloc_pages_success 7 alloc_pages_fail 0"
-	expect "graphics buffers" "${out}" "4 buffers, 24 MB"
+	expect "graphics buffers, without one that is only in a list of open files" "${out}" "5 buffers, 24 MB"
 	expect "the kind of buffer that takes the most" "${out}" "16 MB: 2 of 8192 kB from mtk_mm"
 	expect "the second kind of buffer" "${out}" "8 MB: 2 of 4096 kB from system"
+	expect "a small kind of buffer" "${out}" "0 MB: 1 of 64 kB from system"
 	expect "the program with the most buffers" "${out}" "16 2 2000 com.android.systemui"
-	expect "a program that has a buffer open twice" "${out}" "12 2 1000 system_server"
+	expect "the kind of buffer it has" "${out}" "    16 MB: 2 of 8192 kB from mtk_mm"
+	expect "the name of the buffers it has" "${out}" "    16 MB: 2 named VRI[StatusBar]#N"
+	expect "a program that has a buffer open twice" "${out}" "12 3 1000 system_server"
+	expect "the largest kind of buffer it has" "${out}" "    8 MB: 1 of 8192 kB from mtk_mm"
+	expect "the second kind of buffer it has" "${out}" "    4 MB: 1 of 4096 kB from system"
+	expect "the name of its largest buffer" "${out}" "    8 MB: 1 named VRI[StatusBar]#N"
+	expect "the name of its second buffer" "${out}" "    4 MB: 1 named Wallpaper N of N"
+	expect "buffers with a name" "${out}" "buffers with a name: 3; the names that add up to the most, with N for every number and cut after the first #N:"
+	expect "two windows of one name together" "${out}" "16 MB: 2 named VRI[StatusBar]#N"
+	expect "a name with two numbers" "${out}" "4 MB: 1 named Wallpaper N of N"
+	expect_order "the names below the kinds" "${out}" "0 MB: 1 of 64 kB from system" \
+		"16 MB: 2 named VRI[StatusBar]#N"
+	expect_order "the name that takes the most first" "${out}" "16 MB: 2 named VRI[StatusBar]#N" \
+		"4 MB: 1 named Wallpaper N of N"
+	expect_order "the names in front of the programs" "${out}" "4 MB: 1 named Wallpaper N of N" \
+		"16 2 2000 com.android.systemui"
+	expect_order "the names of a program below its kinds" "${out}" "    16 MB: 2 of 8192 kB from mtk_mm" \
+		"    16 MB: 2 named VRI[StatusBar]#N"
+	expect_order "the names of the second program below its kinds" "${out}" "    4 MB: 1 of 4096 kB from system" \
+		"    8 MB: 1 named VRI[StatusBar]#N"
+	expect_order "the largest name of a program first" "${out}" "    8 MB: 1 named VRI[StatusBar]#N" \
+		"    4 MB: 1 named Wallpaper N of N"
 	expect_order "the kind that takes the most first" "${out}" "16 MB: 2 of 8192 kB from mtk_mm" \
 		"8 MB: 2 of 4096 kB from system"
-	expect_order "the program with the most first" "${out}" "16 2 2000 com.android.systemui" \
-		"12 2 1000 system_server"
+	expect_order "the kinds of a program below it" "${out}" "16 2 2000 com.android.systemui" \
+		"    16 MB: 2 of 8192 kB from mtk_mm"
+	expect_order "the program with the most first" "${out}" "    16 MB: 2 of 8192 kB from mtk_mm" \
+		"12 3 1000 system_server"
+	expect_order "the kinds of the second program below it" "${out}" "12 3 1000 system_server" \
+		"    8 MB: 1 of 8192 kB from mtk_mm"
+	expect_order "the largest kind of a program first" "${out}" "    8 MB: 1 of 8192 kB from mtk_mm" \
+		"    4 MB: 1 of 4096 kB from system"
 	expect "buffers that no program has open" "${out}" "buffers that no program has open and a driver alone holds: 1, 4 MB"
 	expect "the kind of those buffers" "${out}" "4 MB: 1 of 4096 kB from system"
 	expect "the count of MediaTek" "${out}" "by the count of MediaTek (/proc/dma_heap/stats) no program holds: 4 MB"
@@ -947,6 +1417,7 @@ check() {
 	expect "GPU driver, the largest user" "${out}" "30000 1000"
 	expect "largest program, with its part of shared pages" "${out}" "300000 400000 250000 380000 -900 1000 system_server"
 	expect "second program, a name with the letter n" "${out}" "100000 50000 ? ? 905 2000 com.android.systemui"
+	expect "a program that ended meanwhile" "${out}" "60000 40000 ? ? ? 4000 (ended while the report was made)"
 	expect "switch of this kernel" "${out}" "swapin_cma Y"
 	expect "switch of Samsung" "${out}" "mem_boost_mode 0"
 	expect "parameter of zram" "${out}" "zram_balance_ratio 25"
@@ -958,12 +1429,21 @@ check() {
 	expect "background limit in bytes" "${out}" "vm.dirty_background_bytes = 104857600"
 	expect "property" "${out}" "[ro.lmk.swap_free_low_percentage]: [20]"
 	expect "property about a phone with little RAM" "${out}" "[ro.config.low_ram]: [false]"
-	expect "kills in the event log" "${out}" "kills in the event log: 10, from 12-10 09:50:00 to 12-10 09:58:01"
-	expect "how far back the event log goes" "${out}" "the event log goes back to 12-10 07:30:15"
-	expect "processes that were started" "${out}" "processes that Android started, in the event log: 6"
+	expect "kills in the event log, over midnight, and in how many minutes" "${out}" "kills in the event log: 10 in 608.0 minutes, from 12-09 23:50:00 to 12-10 09:58:01"
+	expect "how far back the event log goes" "${out}" "the event log goes back to 12-09 23:30:15"
+	expect "processes that were started, and in how many minutes" "${out}" "processes that Android started, in the event log: 6 in 625.4 minutes"
 	expect "the process that was started most often" "${out}" "4 com.example.app"
+	expect "what it was started for most often" "${out}" "    3 for service {com.example.app/.Push}"
+	expect "a process that was started for a content provider" "${out}" "    1 for content provider {com.example.two/.Provider}"
 	expect "a process with a colon in its name" "${out}" "1 com.example.work:remote"
+	expect "what that one was started for" "${out}" "    1 for broadcast {com.example.work/.Receiver}"
 	expect_order "what was started most often first" "${out}" "4 com.example.app" "1 com.example.two"
+	expect_order "what a process was started for is below it" "${out}" "4 com.example.app" \
+		"    3 for service {com.example.app/.Push}"
+	expect_order "and above the next process" "${out}" "    3 for service {com.example.app/.Push}" \
+		"1 com.example.two"
+	expect_order "each process with its own" "${out}" "1 com.example.two" \
+		"    1 for content provider {com.example.two/.Provider}"
 	expect "kills for the first reason number" "${out}" "7 reason 3: little free memory and little free swap"
 	expect "kills for the second reason number" "${out}" "2 reason 2: little free swap, and files are read again and again"
 	expect "kills for a reason number without a name" "${out}" "1 reason 12: not known to this script"
@@ -993,11 +1473,69 @@ check() {
 	expect "count of low file" "${out}" "lines with \"low file detected\": 1"
 	expect "count of drop_caches" "${out}" "lines with \"drop_caches: \": 1"
 	expect "who emptied the page cache" "${out}" "[  104.0] cleaner.sh (4321): drop_caches: 1"
+	expect "asleep, by the clock of the kernel" "${out}" "asleep for 10.7 h of the 21.5 h since boot"
+	expect "times asleep and tries that failed" "${out}" "times the phone went to sleep: 41, tries that failed: 1234"
+	expect "a step at which tries failed" "${out}" "failed_suspend 1200"
+	expect "a second step at which tries failed" "${out}" "failed_suspend_noirq 34"
+	expect "the last try that failed" "${out}" "the last try that failed: error -16, at the step suspend, at the device 11201000.usb0"
+	expect "what stopped the last try, from a file without a newline" "${out}" "Abort: Pending Wakeup Sources: gauge coulomb wakelock event4 "
+	expect "the last sleep" "${out}" "the last sleep: 0.5 s on the way down and up, 310.3 s asleep"
+	expect "count of wakeup sources" "${out}" "wakeup sources of the kernel: 7, held at this moment: 2"
+	expect "a wakeup source that is held now, with spaces in its name" "${out}" "held now: 512 s gauge coulomb wakelock"
+	expect "a second one that is held now" "${out}" "held now: 3 s event4"
+	expect_order "the one held for longer first" "${out}" "held now: 512 s gauge coulomb wakelock" \
+		"held now: 3 s event4"
+	expect "the wakeup source that was held the longest" "${out}" "10.00 81234 gauge coulomb wakelock"
+	expect "a wakeup source in a directory with two digits" "${out}" "1.50 4000 NETLINK"
+	expect "the third wakeup source" "${out}" "1.00 500 alarmtimer"
+	expect "one of two wakeup sources with one name" "${out}" "0.50 9 event4"
+	expect "the other of the two" "${out}" "0.20 7 event4"
+	expect "a wakeup source with colons in its name" "${out}" "0.03 3 mmc1:0001:2"
+	expect_order "the wakeup source held the longest first" "${out}" "10.00 81234 gauge coulomb wakelock" \
+		"1.50 4000 NETLINK"
+	expect_order "the second in front of the third" "${out}" "1.50 4000 NETLINK" "1.00 500 alarmtimer"
+	expect_order "the two with one name by their time" "${out}" "0.50 9 event4" "0.20 7 event4"
+	expect "on a charger" "${out}" "  mIsPowered=true"
+	expect "kept awake on the charger" "${out}" "  mStayOn=true"
+	expect "the setting that keeps it awake there" "${out}" "  mStayOnWhilePluggedInSetting=7"
+	expect "title of what Android holds" "${out}" "what Android holds at this moment (dumpsys power):"
+	expect "count of wake locks" "${out}" "Wake Locks: size=2"
+	expect "a wake lock that is five hours old" "${out}" "  PARTIAL_WAKE_LOCK              'AudioMix' ACQ=-5h12m3s456ms (uid=1041 pid=700 ws=WorkSource{10123 com.example.app})"
+	expect "count of blockers" "${out}" "Suspend Blockers: size=3"
+	expect "a blocker" "${out}" "  PowerManagerService.Display: ref count=1"
+	expect "the last blocker" "${out}" "  PowerManagerService.Broadcasts: ref count=0"
+	expect_order "wake locks in front of blockers" "${out}" "Wake Locks: size=2" "Suspend Blockers: size=3"
+	if [ "$(grep -c -F "what Android holds at this moment" "${out}")" = 1 ]; then
+		echo "PASS  one title for the two lists of Android"
+	else
+		echo "FAIL  the two lists of Android do not have one title"
+		rc=1
+	fi
+	expect "title of the times of Android's blockers" "${out}" "how long Android held its own blockers (dumpsys suspend_control_internal):"
+	expect "the head of that table" "${out}" " | NAME                          | PID  | TYPE   | STATUS   | ACTIVE COUNT | TOTAL TIME  | MAX TIME   |"
+	expect "the blocker for the wake locks of programs" "${out}" " | PowerManagerService.WakeLocks | 1000 | Native | Active   |        81234 |  36000000ms |   512345ms |"
+	expect "the blocker for the screen" "${out}" " | PowerManagerService.Display   | 1000 | Native | Inactive |          150 |  14400000ms |  3600000ms |"
+	expect "a blocker of another program" "${out}" " | radio-interface               |  900 | Native | Inactive |         9000 |    180000ms |      400ms |"
+	expect "tries to sleep in the kernel log" "${out}" "lines of the kernel log with \"PM: suspend entry\": 2"
+	expect "what stopped a try, in the kernel log" "${out}" "[  200.5] PM: Pending Wakeup Sources: gauge coulomb wakelock "
+	expect "a try that failed, in the kernel log" "${out}" "[  200.6] PM: Some devices failed to suspend, or early wake event detected"
+	expect "the second try, in the kernel log" "${out}" "[  300.0] PM: suspend entry (deep)"
+	expect "tasks that did not freeze" "${out}" "[  300.1] Freezing of tasks aborted after 0.002 seconds"
+	expect "the last wakeup source, in the kernel log" "${out}" "[  300.2] PM: Last active Wakeup Source: alarmtimer"
+	expect "a device that did not sleep" "${out}" "[  300.3] PM: Device 11201000.usb0 failed to suspend: error -16"
+	expect "the last line about sleep" "${out}" "[  300.4] PM: suspend exit"
 	if grep -q -e "kworker" -e "ro.unrelated" -e "unrelated line" -e "serialno" \
 		-e "loglevel" -e "SECRET1" -e "gic_of_init" -e "nice-name" \
 		-e "page cache emptied" -e "Movable" -e "beginning of" -e "camera3" \
-		-e "09:50:00 3001" -e "09:50:05 3002" -e "com.android.settings" \
-		-e "shared.two" -e "0x000000000" -e "am_proc_start" "${out}"; then
+		-e "23:50:00 3001" -e "09:50:05 3002" -e "com.android.settings" -e "/.Main" \
+		-e "shared.two" -e "0x000000000" -e "am_proc_start" -e "unused_lock" \
+		-e "failed_freeze" -e "failed_resume" -e "mWakefulness" -e "Display Power" \
+		-e "200.0] PM" -e "    0 MB" -e "32768 kB" -e "/proc/timer_list" \
+		-e "/sys/power/suspend_stats" -e "/sys/kernel/wakeup_reasons" \
+		-e "/sys/class/wakeup" -e "has no list" -e "has no table" -e "| alarmtimer" \
+		-e "none of them was held" -e "no buffer" -e "named late" -e " named\$" \
+		-e "BLAST" -e "none of the buffers" \
+		-e "mBatteryLevel" -e "Suspend Stats" "${out}"; then
 		echo "FAIL  the report holds what it should leave out"
 		rc=1
 	else
@@ -1012,6 +1550,7 @@ check() {
 # its own, is used when it is installed.
 tools="${here}/../../kernel/prebuilts/build-tools/linux-x86/bin"
 # $1: the directory to make, $2: the directory with getprop, logcat, dmesg
+# and, in some, dumpsys
 android_tools() {
 	mkdir -p "$1"
 	for applet in cat cut date grep head sed sort tail tr; do
@@ -1019,6 +1558,9 @@ android_tools() {
 	done
 	ln -s "${tools}/one-true-awk" "$1/awk"
 	cp "$2/getprop" "$2/logcat" "$2/dmesg" "$1/"
+	if [ -x "$2/dumpsys" ]; then
+		cp "$2/dumpsys" "$1/"
+	fi
 }
 android=""
 if [ -x "${tools}/toybox" ] && [ -x "${tools}/one-true-awk" ]; then
@@ -1026,6 +1568,7 @@ if [ -x "${tools}/toybox" ] && [ -x "${tools}/one-true-awk" ]; then
 	android_tools "${android}" "${bin}"
 	android_tools "${tmp}/android_quiet" "${quiet}"
 	android_tools "${tmp}/android_slow" "${slow}"
+	android_tools "${tmp}/android_late" "${late}"
 else
 	echo "note: no toybox and one-true-awk in kernel/prebuilts: only the programs of this machine are used"
 fi
@@ -1039,10 +1582,12 @@ for shell in sh dash bash mksh "busybox sh"; do
 	check "${run}" "${bin}:${PATH}" "${shell}"
 	check_restart "${run}" "${quiet}:${PATH}" "${shell}"
 	check_slow "${run}" "${slow}:${PATH}" "${shell}"
+	check_late "${run}" "${late}:${PATH}" "${shell}"
 	[ -n "${android}" ] || continue
 	check "${run}" "${android}" "${shell}, toybox, one-true-awk"
 	check_restart "${run}" "${tmp}/android_quiet" "${shell}, toybox, one-true-awk"
 	check_slow "${run}" "${tmp}/android_slow" "${shell}, toybox, one-true-awk"
+	check_late "${run}" "${tmp}/android_late" "${shell}, toybox, one-true-awk"
 done
 
 # Nothing of all this is there, but for boot arguments that the report
@@ -1063,11 +1608,54 @@ expect "says that the list of reservations is missing" "${out}" "-- /proc/memsiz
 expect "says that no boot argument is about memory" "${out}" "none of them is set"
 expect "length of the boot arguments" "${out}" "the whole line: 23 of at most 4095 characters"
 expect "says where the CMA counters are" "${out}" "-- /sys/kernel/mm/cma: not there; cma_alloc_success and cma_alloc_fail of the vmstat part count all areas"
+expect "says that the clock of the kernel is missing" "${out}" "-- /proc/timer_list: not there"
+expect "says that the wakeup sources are missing" "${out}" "-- /sys/class/wakeup: not there"
 if [ "$(tail -n 1 "${out}")" = "== end of the report ==" ]; then
 	echo "PASS  the end mark is there too"
 else
 	echo "FAIL  no end mark"
 	rc=1
+fi
+
+# The clock of the kernel is read after the uptime: on a phone that has not
+# slept it can be ahead. Here it is ahead by minutes, which shows in a
+# number with one decimal: the report takes the uptime for both. And one
+# wakeup source that was never held, and one graphics buffer, which a
+# program has open and which has no name.
+mkdir -p "${tmp}/ahead/proc/700/fdinfo" "${tmp}/ahead/sys/class/wakeup/wakeup0" \
+	"${tmp}/ahead/sys/kernel/dmabuf/buffers/21"
+echo 2097152 > "${tmp}/ahead/sys/kernel/dmabuf/buffers/21/size"
+echo system > "${tmp}/ahead/sys/kernel/dmabuf/buffers/21/exporter_name"
+echo composer > "${tmp}/ahead/proc/700/comm"
+printf 'pos:\t0\nflags:\t02000002\nmnt_id:\t9\nino:\t21\nsize:\t2097152\ncount:\t1\nexp_name:\tsystem\n' \
+	> "${tmp}/ahead/proc/700/fdinfo/3"
+echo "alarmtimer" > "${tmp}/ahead/sys/class/wakeup/wakeup0/name"
+echo 0 > "${tmp}/ahead/sys/class/wakeup/wakeup0/total_time_ms"
+echo 0 > "${tmp}/ahead/sys/class/wakeup/wakeup0/active_count"
+echo 0 > "${tmp}/ahead/sys/class/wakeup/wakeup0/active_time_ms"
+echo "4384.00 20000.00" > "${tmp}/ahead/proc/uptime"
+printf 'Timer List Version: v0.9\nHRTIMER_MAX_CLOCK_BASES: 8\nnow at 4700000000000 nsecs\n\n' \
+	> "${tmp}/ahead/proc/timer_list"
+out="${tmp}/report.ahead"
+MEMREPORT_ROOT="${tmp}/ahead" PATH="${tmp}/nobin:/usr/bin:/bin" sh "${script}" > "${out}" 2> "${out}.err" || rc=1
+expect "a clock ahead of the uptime, in the summary" "${out}" "uptime               1.2 h, awake 1.2 h of them"
+expect "a clock ahead of the uptime, in the part about sleep" "${out}" "asleep for 0.0 h of the 1.2 h since boot"
+expect "one wakeup source" "${out}" "wakeup sources of the kernel: 1, held at this moment: 0"
+expect "wakeup sources that were never held" "${out}" "none of them was held since boot"
+if grep -q -e "held the longest" -e "alarmtimer" "${out}"; then
+	echo "FAIL  a list of wakeup sources where none was held"
+	rc=1
+else
+	echo "PASS  no list of wakeup sources where none was held"
+fi
+expect "the program that has the buffer" "${out}" "2 1 700 composer"
+expect "the kind of its buffer" "${out}" "    2 MB: 1 of 2048 kB from system"
+expect "buffers without a name" "${out}" "none of the buffers has a name"
+if grep -q -e "named" -e "with a name" "${out}"; then
+	echo "FAIL  names of buffers where none has one"
+	rc=1
+else
+	echo "PASS  no names of buffers where none has one"
 fi
 
 [ "${rc}" = 0 ] && echo "all checks passed"

@@ -11,10 +11,12 @@
 #
 # It reads files below /proc and /sys, the list of packages of Android
 # (/data/system/packages.list, for the names of the programs that were
-# ended) and the output of getprop, logcat and dmesg. It changes nothing.
-# The report names the programs that hold the most memory and the ones the
-# low memory killer ended. Its last line is "== end of the report ==": a
-# report without it was cut off on the way.
+# ended) and the output of getprop, logcat, dmesg and dumpsys (power and
+# suspend_control_internal). It changes nothing. The report names the
+# programs that hold the most memory, the ones the low memory killer ended,
+# the ones that keep the phone awake and the windows that graphics buffers
+# are for. Its last line is "== end of the report ==": a report without it
+# was cut off on the way.
 #
 #   MEMREPORT_ROOT=<dir>  read <dir>/proc and <dir>/sys (tools/memreport_test)
 
@@ -85,7 +87,24 @@ name_of() {
 	echo "${name:-?}"
 }
 
-echo "memreport 4"
+# For the awk programs that count lines of the event log. secs: the seconds
+# of a line from its day and its time, "12-28" and "22:55:29.123". span: the
+# minutes from the first line to the last one, as words; m0 and m1 are their
+# months. Two lines of one month can be compared; with the turn of a month
+# between them, and for a single line, nothing is said.
+log_span='
+function secs(day, time,    d, t) {
+	split(day, d, "-")
+	split(time, t, ":")
+	return ((d[2] * 24 + t[1]) * 60 + t[2]) * 60 + t[3]
+}
+function span(m0, t0, m1, t1) {
+	if (m0 == m1 && t1 > t0)
+		return sprintf(" in %.1f minutes", (t1 - t0) / 60)
+	return ""
+}'
+
+echo "memreport 5"
 date 2>/dev/null
 echo "kernel: $(cat "$R/proc/sys/kernel/osrelease" 2>/dev/null)"
 if have getprop; then
@@ -117,6 +136,9 @@ section "summary"
 	# The first line of the Mali driver of MediaTek: its name and its pages.
 	echo "@gpu"
 	head -n 1 "$R/proc/mtk_mali/gpu_memory" 2>/dev/null
+	# The third line of a long list: "now at 123456789 nsecs".
+	echo "@clock"
+	head -n 3 "$R/proc/timer_list" 2>/dev/null
 } | awk '
 function mb(kb) { return sprintf("%.0f MB", kb / 1024) }
 function gb(pages) { return sprintf("%.1f GB", pages * 4 / 1048576) }
@@ -140,9 +162,12 @@ sec == "/proc/modules" { mods++; mod_bytes += $2 }
 # "1.50 1.20 1.00 3/3812 12345": the number after the slash is all threads.
 sec == "/proc/loadavg" { split($4, la, "/"); threads = la[2] }
 sec == "processes" { procs++ }
-# For each processor the 1/100 s it spent in each state: at work for
-# programs, for the kernel, idle and so on. While the phone sleeps none of
-# them counts, so the largest of the sums is the time the phone was awake.
+# The clock of the kernel that stands still while the phone sleeps: what it
+# shows is the time the phone was awake. Only root can read it.
+sec == "clock" && $1 == "now" && $2 == "at" { clock = $3 / 1e9 }
+# Without it: for each processor the 1/100 s it spent in each state, at work
+# for programs, for the kernel, idle and so on. While the phone sleeps none
+# of them counts, so the largest of the sums is the time it was awake too.
 sec == "/proc/stat" && $1 ~ /^cpu[0-9]+$/ {
 	t = 0
 	for (i = 2; i <= 9; i++)
@@ -154,7 +179,7 @@ sec == "/proc/stat" && $1 ~ /^cpu[0-9]+$/ {
 sec == "/proc/stat" && $1 == "processes" { forks = $2 }
 sec == "dmabuf" { dma += $1; dma_n++ }
 sec == "gpu" && $2 ~ /^[0-9]+$/ { gpu_pages = $2; seen_gpu = 1 }
-sec == "/sys/block/zram0/mm_stat" { orig = $1; used = $3; seen_mm = 1 }
+sec == "/sys/block/zram0/mm_stat" { orig = $1; used = $3; most = $5; seen_mm = 1 }
 # "lzo lzo-rle [lz4] zstd": the one in brackets is in use.
 sec == "/sys/block/zram0/comp_algorithm" && match($0, /\[[^]]*\]/) {
 	algo = substr($0, RSTART + 1, RLENGTH - 2)
@@ -174,9 +199,9 @@ END {
 	h = up / 3600
 	per = "per hour"
 	of = "of the uptime"
-	if (awake > 0) {
+	woke = (clock > 0) ? clock : awake / 100
+	if (woke > 0) {
 		# Not more than the uptime: the two are read a moment apart.
-		woke = awake / 100
 		if (up > 0 && woke > up)
 			woke = up
 		if (up > 0)
@@ -252,6 +277,10 @@ END {
 			printf " (%.1f : 1)", in_ram / used
 		if (seen_bd)
 			printf ", %s more on flash", mb(wb * 4)
+		# The most RAM it took since it was set up: how full it was then
+		# is that number times the ratio of then, which nobody wrote down.
+		if (most > 0)
+			printf "; %s of RAM when it held the most", mb(most / 1024)
 		printf "\n"
 	}
 	if (seen_vmstat) {
@@ -325,7 +354,7 @@ if have logcat; then
 		cat "$R/data/system/packages.list" 2>/dev/null
 		echo "@kills"
 		logcat -d -b events -s killinfo 2>/dev/null | grep -F "killinfo"
-	} | awk -v swap_total="${swap_total:-0}" '
+	} | awk -v swap_total="${swap_total:-0}" "$log_span"'
 function who(uid,    app, s) {
 	app = uid % 100000
 	if (app >= 90000)
@@ -370,9 +399,14 @@ sec == "packages" {
 		next
 	kills++
 	t = $1 " " substr($2, 1, 8)
-	if (kills == 1)
+	if (kills == 1) {
 		first = t
+		t0 = secs($1, $2)
+		m0 = substr($1, 1, 2)
+	}
 	last = t
+	t1 = secs($1, $2)
+	m1 = substr($1, 1, 2)
 	reason[f[6] + 0]++
 	victim[who(f[2])]++
 	free = ""
@@ -389,7 +423,7 @@ END {
 		print "kills in the event log: 0"
 		exit
 	}
-	printf "kills in the event log: %d, from %s to %s\n", kills, first, last
+	printf "kills in the event log: %d%s, from %s to %s\n", kills, span(m0, t0, m1, t1), first, last
 	print "by reason (its number, and what the lmkd of Android means by it):"
 	for (i = 0; i < 6; i++) {
 		best = ""
@@ -424,8 +458,10 @@ END {
 	[ -z "$since" ] || echo "the event log goes back to $since"
 	# Android logs every process that it starts: am_proc_start: [user of
 	# the phone,pid,user id,name,for what,component]. A program that is
-	# ended and started again and again stands out here.
-	logcat -d -b events -s am_proc_start 2>/dev/null | grep -F "am_proc_start" | awk '
+	# ended and started again and again stands out here, and what it was
+	# started for says who brings it back: a service of its own, a
+	# broadcast, another program that asks its content provider.
+	logcat -d -b events -s am_proc_start 2>/dev/null | grep -F "am_proc_start" | awk "$log_span"'
 {
 	i = index($0, "[")
 	if (i == 0)
@@ -434,13 +470,26 @@ END {
 	if (n < 4)
 		next
 	starts++
+	if (starts == 1) {
+		t0 = secs($1, $2)
+		m0 = substr($1, 1, 2)
+	}
+	t1 = secs($1, $2)
+	m1 = substr($1, 1, 2)
 	count[f[4]]++
+	# What is left of the entry, without the bracket that ends it.
+	what = ""
+	for (k = 5; k <= n; k++)
+		what = what (k > 5 ? " " : "") f[k]
+	sub(/\]$/, "", what)
+	if (what != "")
+		whats[f[4], what]++
 }
 END {
-	printf "processes that Android started, in the event log: %d\n", starts
+	printf "processes that Android started, in the event log: %d%s\n", starts, span(m0, t0, m1, t1)
 	if (starts == 0)
 		exit
-	print "started most often:"
+	print "started most often, and below each what it was started for most often:"
 	for (i = 0; i < 8; i++) {
 		best = ""
 		for (k in count)
@@ -451,6 +500,17 @@ END {
 			break
 		printf "%d %s\n", count[best], best
 		delete count[best]
+		top = ""
+		for (k in whats) {
+			split(k, part, SUBSEP)
+			if (part[1] == best && (top == "" || whats[k] > whats[top] ||
+					(whats[k] == whats[top] && k < top)))
+				top = k
+		}
+		if (top != "") {
+			split(top, part, SUBSEP)
+			printf "    %d for %s\n", whats[top], part[2]
+		}
 	}
 }'
 	# The log of lmkd itself. The lmkd of Android writes a line for each
@@ -497,9 +557,179 @@ END { if (t > 0) printf "free swap now: %.0f %% of its size\n", 100 * f / t }' "
 	fi
 fi
 
+log=""
+have dmesg && log=$(dmesg 2>/dev/null)
+
+section "sleep"
+# The kernel has a clock that stands still while the phone sleeps, in the
+# third line of /proc/timer_list. The uptime goes on.
+if [ -r "$R/proc/timer_list" ]; then
+	{
+		cat "$R/proc/uptime" 2>/dev/null
+		head -n 3 "$R/proc/timer_list" 2>/dev/null
+	} | awk '
+NR == 1 && $1 + 0 > 0 { up = $1 }
+$1 == "now" && $2 == "at" { woke = $3 / 1e9 }
+END {
+	if (up > 0 && woke > 0) {
+		if (woke > up)
+			woke = up
+		printf "asleep for %.1f h of the %.1f h since boot\n", (up - woke) / 3600, up / 3600
+	} else
+		print "-- /proc/timer_list: the clock of the kernel is not in its first lines"
+}'
+else
+	echo "-- /proc/timer_list: not there"
+fi
+# Every try to sleep ends in one of two counts. A try fails when a driver
+# says no, and when something wakes the phone while it is on its way down.
+d="$R/sys/power/suspend_stats"
+if [ -r "$d/success" ]; then
+	fail=$(cat "$d/fail" 2>/dev/null)
+	echo "times the phone went to sleep: $(cat "$d/success" 2>/dev/null), tries that failed: ${fail:-?}"
+	for f in failed_freeze failed_prepare failed_suspend failed_suspend_late \
+		failed_suspend_noirq failed_resume failed_resume_early failed_resume_noirq; do
+		n=$(cat "$d/$f" 2>/dev/null)
+		[ "${n:-0}" = 0 ] || echo "$f $n"
+	done
+	if [ "${fail:-0}" != 0 ]; then
+		step=$(cat "$d/last_failed_step" 2>/dev/null)
+		dev=$(cat "$d/last_failed_dev" 2>/dev/null)
+		echo "the last try that failed: error $(cat "$d/last_failed_errno" 2>/dev/null)${step:+, at the step $step}${dev:+, at the device $dev}"
+	fi
+else
+	echo "-- /sys/power/suspend_stats: not there"
+fi
+# What woke the phone the last time: the number and the name of an
+# interrupt. Or, with "Abort:" in front, what stopped the last try.
+d="$R/sys/kernel/wakeup_reasons"
+if [ -r "$d/last_resume_reason" ]; then
+	echo "what ended the last sleep, or stopped the last try:"
+	why=$(head -n 6 "$d/last_resume_reason" 2>/dev/null)
+	echo "${why:-nothing is named}"
+	[ -r "$d/last_suspend_time" ] &&
+		awk 'NF == 2 { printf "the last sleep: %.1f s on the way down and up, %.1f s asleep\n", $1, $2 }' \
+			"$d/last_suspend_time" 2>/dev/null
+else
+	echo "-- /sys/kernel/wakeup_reasons: not there"
+fi
+# A wakeup source is a name under which a driver keeps the phone from
+# sleeping. For each: how long it was held since boot, how often, and for
+# how long it is held right now. What Android and its programs hold is not
+# among them; that follows below.
+if [ -d "$R/sys/class/wakeup" ]; then
+	{
+		echo "@name"
+		grep -H . "$R"/sys/class/wakeup/*/name 2>/dev/null
+		echo "@held"
+		grep -H . "$R"/sys/class/wakeup/*/total_time_ms 2>/dev/null
+		echo "@times"
+		grep -H . "$R"/sys/class/wakeup/*/active_count 2>/dev/null
+		echo "@now"
+		grep -H . "$R"/sys/class/wakeup/*/active_time_ms 2>/dev/null
+	} | awk '
+# The n largest of an array of milliseconds, each with its name; the array
+# is emptied of them.
+function largest(ms, n, unit, more,    i, d, best) {
+	for (i = 0; i < n; i++) {
+		best = ""
+		for (d in ms)
+			if (best == "" || ms[d] > ms[best] || (ms[d] == ms[best] && d < best))
+				best = d
+		if (best == "" || ms[best] <= 0)
+			return
+		if (more)
+			printf "%.2f %d %s\n", ms[best] / unit, times[best], ((best in name) ? name[best] : "?")
+		else
+			printf "held now: %.0f s %s\n", ms[best] / unit, ((best in name) ? name[best] : "?")
+		delete ms[best]
+	}
+}
+BEGIN {
+	tail["name"] = "/name:"
+	tail["held"] = "/total_time_ms:"
+	tail["times"] = "/active_count:"
+	tail["now"] = "/active_time_ms:"
+}
+/^@/ { sec = substr($0, 2); next }
+# ".../wakeup12/name:alarmtimer": the directory tells them apart, a name
+# can be there twice.
+(i = index($0, tail[sec])) > 0 {
+	d = substr($0, 1, i - 1)
+	val = substr($0, i + length(tail[sec]))
+	seen[d] = 1
+	if (sec == "name")
+		name[d] = val
+	else if (sec == "held")
+		held[d] = val + 0
+	else if (sec == "times")
+		times[d] = val + 0
+	else if (val + 0 > 0)
+		now[d] = val + 0
+}
+END {
+	for (d in seen)
+		n++
+	for (d in now)
+		active++
+	for (d in held)
+		if (held[d] > 0)
+			ever++
+	printf "wakeup sources of the kernel: %d, held at this moment: %d\n", n, active
+	largest(now, 8, 1000, 0)
+	if (ever > 0) {
+		print "held the longest since boot: hours, times, name"
+		largest(held, 10, 3600000, 1)
+	} else if (n > 0)
+		print "none of them was held since boot"
+}'
+else
+	echo "-- /sys/class/wakeup: not there"
+fi
+if have dumpsys; then
+	# What Android itself says. Whether the phone is on a charger, and
+	# whether a setting keeps it awake there (the developer option "Stay
+	# awake"). Then the wake locks that programs hold at this moment, each
+	# with how long ago it was taken (ACQ), and the blockers through which
+	# Android keeps the kernel from sleeping. Each of the two lists ends
+	# with an empty line.
+	power=$(dumpsys power 2>/dev/null)
+	echo "$power" | grep -E '^ *m(IsPowered|PlugType|StayOn|StayOnWhilePluggedInSetting)=' | head -n 6
+	found=""
+	for mark in "Wake Locks: size=" "Suspend Blockers: size="; do
+		list=$(echo "$power" | awk -v mark="$mark" '
+index($0, mark) > 0 { on = 1 }
+on && NF == 0 { exit }
+on { print }' | head -n 20)
+		[ -n "$list" ] || continue
+		[ -n "$found" ] || echo "what Android holds at this moment (dumpsys power):"
+		found=1
+		echo "$list"
+	done
+	[ -n "$found" ] || echo "the output of \"dumpsys power\" has no list of wake locks"
+	# The service through which Android sends the kernel to sleep keeps a
+	# table of all that was ever held, with the time in all. While one of
+	# its own entries (TYPE Native) is held it does not even try, and the
+	# counts of the kernel above stay where they are.
+	held=$(dumpsys suspend_control_internal 2>/dev/null |
+		grep -e "NAME .*TYPE" -e "Native" -e "PowerManagerService" | head -n 24)
+	if [ -n "$held" ]; then
+		echo "how long Android held its own blockers (dumpsys suspend_control_internal):"
+		echo "$held"
+	else
+		echo "the output of \"dumpsys suspend_control_internal\" has no table of blockers"
+	fi
+fi
+if have dmesg; then
+	# The kernel writes a line when it starts to go to sleep and when it
+	# is back, and what stopped it on the way.
+	echo "lines of the kernel log with \"PM: suspend entry\": $(echo "$log" | grep -c -e "PM: suspend entry")"
+	echo "$log" | grep -e "PM: suspend e" -e "Wakeup Source" -e "failed to suspend" \
+		-e "Freezing of tasks" | tail -n 8
+fi
+
 if have dmesg; then
 	section "kernel log"
-	log=$(dmesg 2>/dev/null)
 	for p in "alloc stall" "low file detected" "psi: update_triggers" \
 		"Out of memory" "cma: .*alloc failed" "page allocation failure" \
 		"drop_caches: "; do
@@ -515,19 +745,23 @@ if [ -d "$R/sys/kernel/dmabuf/buffers" ]; then
 	# Every buffer has a directory with its size and with who made it.
 	# The name of the directory is a number, and a program that has the
 	# buffer open shows that number as "ino:" in its fdinfo, with
-	# "exp_name:" after it. Buffers of one size from one maker are a kind
-	# here. A buffer that no program has open lives on because a driver
-	# still uses it.
+	# "exp_name:" after it. Then comes "name:", where the buffer was given
+	# a name. Android asks for the buffers of a window with a name like
+	# "VRI[StatusBar]#12(BLAST Consumer)12", and the kernel of MediaTek
+	# lets the graphics library pass it on; it keeps 32 characters.
+	# Buffers of one size from one maker are a kind here. A buffer that no
+	# program has open lives on because a driver still uses it.
 	{
 		echo "@made"
 		grep -H . "$R"/sys/kernel/dmabuf/buffers/*/exporter_name 2>/dev/null
 		echo "@size"
 		grep -H . "$R"/sys/kernel/dmabuf/buffers/*/size 2>/dev/null
 		echo "@open"
-		grep -r -s -H -e "^ino:" -e "^exp_name:" "$R"/proc/[0-9]*/fdinfo 2>/dev/null
+		grep -r -s -H -e "^ino:" -e "^exp_name:" -e "^name:" "$R"/proc/[0-9]*/fdinfo 2>/dev/null
 	} | awk '
-# The n kinds with the largest sums; the two arrays are emptied by it.
-function kinds(sum, count, n,    i, k, best) {
+# The n entries with the largest sums, kinds or names; they are taken out of
+# the array.
+function kinds(sum, count, n, word,    i, k, best) {
 	for (i = 0; i < n; i++) {
 		best = ""
 		for (k in sum)
@@ -535,9 +769,36 @@ function kinds(sum, count, n,    i, k, best) {
 				best = k
 		if (best == "")
 			return
-		printf "T %.0f MB: %d of %s\n", sum[best] / 1048576, count[best], best
+		printf "T %.0f MB: %d %s %s\n", sum[best] / 1048576, count[best], word, best
 		delete sum[best]
 	}
+}
+# The same for one program, whose pid is the first part of the index: its n
+# largest entries of 1 MB and more.
+function most(sum, count, pid, n, word,    j, pk, top, part) {
+	for (j = 0; j < n; j++) {
+		top = ""
+		for (pk in sum) {
+			split(pk, part, SUBSEP)
+			if (part[1] == pid && (top == "" || sum[pk] > sum[top] ||
+					(sum[pk] == sum[top] && pk < top)))
+				top = pk
+		}
+		if (top == "" || sum[top] < 1048576)
+			return
+		split(top, part, SUBSEP)
+		printf "K %.0f MB: %d %s %s\n", sum[top] / 1048576, count[top], word, part[2]
+		delete sum[top]
+	}
+}
+# The name of a buffer without what tells two windows of one kind apart:
+# every number in it is N, and it ends with the first "#N".
+function plain(s,    i) {
+	sub(/^[ \t]+/, "", s)
+	gsub(/[0-9]+/, "N", s)
+	if ((i = index(s, "#N")) > 0)
+		s = substr(s, 1, i + 1)
+	return s
 }
 # The number of the buffer: the last part of the path in front of position i.
 function number(i,    d) {
@@ -550,18 +811,31 @@ sec == "made" && (i = index($0, "/exporter_name:")) > 0 { made[number(i)] = subs
 sec == "size" && (i = index($0, "/size:")) > 0 { size[number(i)] = substr($0, i + 6) + 0 }
 sec == "open" {
 	seen_open = 1
-	if ((i = index($0, ":ino:")) > 0) {
+	if ((i = index($0, ":name:")) > 0 && substr($0, 1, i - 1) == path) {
+		# The name of the open file whose lines came just before: it
+		# counts where that file was taken for a buffer.
+		nm = plain(substr($0, i + 6))
+		if (path == buffer && nm != "")
+			label[ino] = nm
+	} else if ((i = index($0, ":ino:")) > 0) {
 		path = substr($0, 1, i - 1)
 		ino = substr($0, i + 5) + 0
-	} else if ((i = index($0, ":exp_name:")) > 0 && substr($0, 1, i - 1) == path) {
+	} else if ((i = index($0, ":exp_name:")) > 0 && substr($0, 1, i - 1) == path &&
+			(ino in size)) {
+		# Not a buffer that was made after the sizes were read: asking
+		# for its size would add it to the list as one of 0 bytes.
 		n = split(path, part, "/")
 		pid = part[n - 2]
 		if (!((pid, ino) in has)) {
 			has[pid, ino] = 1
 			held[pid] += size[ino]
 			bufs[pid]++
+			k = sprintf("%d kB from %s", size[ino] / 1024, made[ino])
+			own_sum[pid, k] += size[ino]
+			own_count[pid, k]++
 		}
 		open_in[ino] = 1
+		buffer = path
 	}
 }
 END {
@@ -571,6 +845,11 @@ END {
 		k = sprintf("%d kB from %s", size[d] / 1024, made[d])
 		all_sum[k] += size[d]
 		all_count[k]++
+		if (d in label) {
+			name_sum[label[d]] += size[d]
+			name_count[label[d]]++
+			named++
+		}
 		if (!(d in open_in)) {
 			lost += size[d]
 			n_lost++
@@ -582,12 +861,26 @@ END {
 	if (n_all == 0)
 		exit
 	print "T the kinds that add up to the most:"
-	kinds(all_sum, all_count, 10)
+	kinds(all_sum, all_count, 10, "of")
 	if (!seen_open) {
 		print "T which programs have them open could not be read"
 		exit
 	}
-	print "T the programs that have the most of them open (MB, buffers, pid, name), a buffer counted for each program that has it:"
+	if (named > 0) {
+		printf "T buffers with a name: %d; the names that add up to the most, with N for every number and cut after the first #N:\n", named
+		kinds(name_sum, name_count, 10, "named")
+	} else
+		print "T none of the buffers has a name"
+	# What each program has of each name; a buffer that it has open twice
+	# is in the list once.
+	for (pk in has) {
+		split(pk, part, SUBSEP)
+		if (part[2] in label) {
+			his_sum[part[1], label[part[2]]] += size[part[2]]
+			his_count[part[1], label[part[2]]]++
+		}
+	}
+	print "T the programs that have the most of them open (MB, buffers, pid, name), a buffer counted for each program that has it; below each, its kinds and its names of 1 MB and more:"
 	for (i = 0; i < 10; i++) {
 		best = ""
 		for (pid in held)
@@ -598,15 +891,18 @@ END {
 			break
 		printf "P %.0f %d %d\n", held[best] / 1048576, bufs[best], best
 		delete held[best]
+		most(own_sum, own_count, best, 3, "of")
+		most(his_sum, his_count, best, 3, "named")
 	}
 	printf "T buffers that no program has open and a driver alone holds: %d, %.0f MB\n", n_lost, lost / 1048576
 	if (n_lost > 0) {
 		print "T their kinds:"
-		kinds(lost_sum, lost_count, 5)
+		kinds(lost_sum, lost_count, 5, "of")
 	}
 }' | while read -r line; do
 		case "$line" in
 		"P "*) echo "${line#P } $(name_of "${line##* }")" ;;
+		"K "*) echo "    ${line#K }" ;;
 		*) echo "${line#T }" ;;
 		esac
 	done
@@ -693,7 +989,11 @@ END { if (seen) out() }' | sort -rn | head -n 25 | while read -r _ rss swp pid; 
 		fair=$(awk '$1 == "Pss:" { p = $2 }
 $1 == "SwapPss:" { s = $2 }
 END { print (p == "" ? "?" : p), (s == "" ? "?" : s) }' "$R/proc/$pid/smaps_rollup" 2>/dev/null)
-	echo "$rss $swp ${fair:-? ?} ${adj:-?} $pid $(name_of "$pid")"
+	# A program of which not even the name can be read any more ended
+	# after the list above was made.
+	name=$(name_of "$pid")
+	[ "$name" != "?" ] || name="(ended while the report was made)"
+	echo "$rss $swp ${fair:-? ?} ${adj:-?} $pid $name"
 done
 
 section "memory"
